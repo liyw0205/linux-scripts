@@ -28,10 +28,16 @@ EOF
 set -euo pipefail
 if [[ "${1:-}" == "-m" && "${2:-}" == "venv" ]]; then
     venv="$3"
+    [[ -n "${FAKE_ASTR_LOG:-}" ]] && printf '%s\n' "venv $venv" >> "$FAKE_ASTR_LOG"
     mkdir -p "$venv/bin"
     cat > "$venv/bin/python" <<'PYEOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == "-c" ]]; then
+    case "${2:-}" in
+        *version_info*major*minor*) printf '%s\n' "${FAKE_ASTR_VENV_VERSION:-3.13}"; exit 0 ;;
+    esac
+fi
 if [[ "${1:-}" == "-m" && "${2:-}" == "pip" ]]; then
     printf '%s\n' "$*" >> "${FAKE_ASTR_LOG:?}"
     if [[ "${FAKE_ASTR_REQUIRE_ACTIVATED:-0}" == "1" && "${FAKE_ASTR_ACTIVATED:-0}" != "1" ]]; then
@@ -60,6 +66,16 @@ fi
 exit 1
 EOF
     chmod +x "$bin/python3"
+
+    cat > "$bin/python-older" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-m" && "${2:-}" == "venv" ]]; then
+    [[ -n "${FAKE_ASTR_LOG:-}" ]] && printf '%s\n' "wrong-python $3" >> "$FAKE_ASTR_LOG"
+fi
+exit 1
+EOF
+    chmod +x "$bin/python-older"
 }
 
 create_repo() {
@@ -219,6 +235,34 @@ fi
 ASTR_REPO_URL="$repo" install_astr >/dev/null
 assert_venv_activates "$VENV_DIR"
 assert_no_astr_temp "$TMP_DIR/repair-broken"
+
+# An existing but complete 3.11/3.12 environment must not be reused by install.
+set_astr_paths replace-legacy
+git clone -q "$repo" "$APP_DIR"
+mkdir -p "$VENV_DIR/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$VENV_DIR/bin/python"
+printf '#!/usr/bin/env sh\nexit 0\n' > "$VENV_DIR/bin/pip"
+chmod +x "$VENV_DIR/bin/python" "$VENV_DIR/bin/pip"
+printf 'VIRTUAL_ENV="%s"\nexport VIRTUAL_ENV\n' "$VENV_DIR" > "$VENV_DIR/bin/activate"
+printf 'legacy marker\n' > "$VENV_DIR/legacy-marker"
+if ASTR_VENV_VERSION=3.12 venv_is_usable "$VENV_DIR"; then
+    fail "a Python 3.12 venv must not be accepted"
+fi
+ASTR_VENV_VERSION=3.12 ASTR_VENV_PYTHON="$TMP_DIR/bin/python3" ASTR_REPO_URL="$repo" install_astr >/dev/null
+[[ ! -e "$VENV_DIR/legacy-marker" ]] || fail "install should replace the legacy environment"
+[[ -f "$VENV_DIR/pip-installed" ]] || fail "install should rebuild requirements in the 3.13 environment"
+assert_venv_activates "$VENV_DIR"
+assert_no_astr_temp "$TMP_DIR/replace-legacy"
+
+# The venv creation command must be the configured 3.13 runtime, not an older
+# python3 that happens to precede it on PATH.
+set_astr_paths selected-python
+git clone -q "$repo" "$APP_DIR"
+: > "$FAKE_ASTR_LOG"
+ASTR_VENV_PYTHON="$TMP_DIR/bin/python-older" ASTR_REPO_URL="$repo" install_astr >/dev/null 2>/dev/null || true
+grep -qx "wrong-python $VENV_DIR" "$FAKE_ASTR_LOG" || fail "ASTR_VENV_PYTHON was not used"
+[[ ! -e "$VENV_DIR" ]] || fail "the older configured interpreter must not publish a venv"
+assert_no_astr_temp "$TMP_DIR/selected-python"
 
 conflict_repo="$TMP_DIR/conflict-repo"
 create_repo "$conflict_repo"

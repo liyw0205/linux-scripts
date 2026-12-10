@@ -371,6 +371,7 @@ bash astr.sh start
 说明：
 
 - 新安装会先在临时目录完成 git clone、venv 创建和依赖安装，全部成功后再发布到最终目录。
+- 项目虚拟环境固定为 Python 3.13；已有的 3.11/3.12 环境会被识别为不可用，`astr install` 会在暂存后重建，`astr update`/`patch` 不会拿旧环境冒充新环境。
 - `update` 会 `fetch` upstream 后将已跟踪文件重置到远端版本，保留不冲突的未跟踪文件，然后进入现有虚拟环境刷新依赖；依赖安装失败时会回退本次代码更新。
 - `patch` 保留为更严格的 staging 更新路径：只接受干净工作区和 fast-forward 更新，并先构建新 venv；依赖安装失败时保留旧代码和旧 venv。
 
@@ -561,7 +562,7 @@ sub2api update
 | `webdav_copyto_relay.sh` | `rclone`, `bash`, `sudo/root` |
 | `cf.sh` | `systemd`, `cloudflared`, `curl` 或 `wget` |
 | `mihomo.sh` | `systemd`, `curl`, `wget`, `unzip`, `tar`, `gzip`, `file` |
-| `astr.sh` | `git`, `python3`, `python3-venv`, `pip`, `screen` |
+| `astr.sh` | `git`, `python3`（Python 3.13）, `python3-venv`, `pip`, `screen` |
 | `napcat.sh` | `curl`, `git`, `node/npm`, `make/gcc`, `xvfb`, `screen`, `qq` |
 | `newapi.sh` | `docker`, Docker Compose plugin, `tar` |
 | `sub2api.sh` | `docker`, Docker Compose plugin, `pg_dump` inside PostgreSQL container |

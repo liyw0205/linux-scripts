@@ -126,10 +126,17 @@ venv_activation_target() {
 venv_is_usable() {
     local venv_dir="$1"
     local target
+    local version
 
     [[ -x "${venv_dir}/bin/python" && -x "${venv_dir}/bin/pip" && -f "${venv_dir}/bin/activate" ]] || return 1
     target="$(venv_activation_target "${venv_dir}")" || return 1
-    [[ "${target}" == "${venv_dir}" ]]
+    [[ "${target}" == "${venv_dir}" ]] || return 1
+    if [[ -n "${ASTR_VENV_VERSION:-}" ]]; then
+        version="${ASTR_VENV_VERSION}"
+    else
+        version="$("${venv_dir}/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+    fi
+    [[ "${version}" == "3.13" ]]
 }
 
 build_venv_at_path() {
@@ -146,8 +153,10 @@ build_venv_at_path() {
     fi
 
     rmdir "${venv_dir}" 2>/dev/null || true
-    # venv 激活脚本会写入绝对 VIRTUAL_ENV，不能在临时目录创建后再 mv。
-    if ! python3 -m venv "${venv_dir}" || ! install_requirements "${venv_dir}" "${requirements_file}"; then
+    # ASTR_VENV_PYTHON lets tests and preinstalled deployments pick a verified
+    # 3.13 interpreter. The default remains the standard python3 command.
+    local venv_python="${ASTR_VENV_PYTHON:-python3}"
+    if ! "${venv_python}" -m venv "${venv_dir}" || ! install_requirements "${venv_dir}" "${requirements_file}"; then
         rm -rf "${venv_dir}"
         return 1
     fi
@@ -277,7 +286,7 @@ install_astr() {
     if [[ -d "${APP_DIR}/.git" ]]; then
         if venv_is_usable "${VENV_DIR}"; then
             echo "检测到已有 AstrBot 安装: ${APP_DIR}"
-            echo "如需更新请执行: astr update"
+            echo "如需更新代码或依赖，请执行: astr update"
             return 0
         fi
         if [[ ! -f "${APP_DIR}/requirements.txt" ]]; then
@@ -372,7 +381,7 @@ patch_astr() {
         return 1
     fi
     if ! venv_is_usable "${VENV_DIR}"; then
-        echo "未找到虚拟环境: ${VENV_DIR}，请先执行 astr install" >&2
+        echo "未找到 Python 3.13 虚拟环境: ${VENV_DIR}，请先执行 astr install" >&2
         return 1
     fi
 
@@ -476,7 +485,7 @@ update_astr() {
         return 1
     fi
     if ! venv_is_usable "${VENV_DIR}"; then
-        echo "未找到虚拟环境: ${VENV_DIR}，请先执行 astr install" >&2
+        echo "未找到 Python 3.13 虚拟环境: ${VENV_DIR}，请先执行 astr install" >&2
         return 1
     fi
 
