@@ -75,6 +75,14 @@
       '</div><div class="ms-slot-labels"><span>过去</span><span>现在</span></div></div>';
   }
 
+  function mappingSummary(mappings) {
+    var rows = Array.isArray(mappings) ? mappings : [];
+    if (!rows.length) return "直连";
+    return rows.map(function (mapping) {
+      return escapeHtml(mapping.mapping_label || "直连") + " · " + number(mapping.total_requests) + " 次";
+    }).join("，");
+  }
+
   function modelCard(model, filteredChannel) {
     var channels = model.channels || [];
     var selected = filteredChannel ? channels.find(function (item) {
@@ -97,6 +105,7 @@
       '<div class="ms-metric"><div class="ms-metric-label">成功率</div><div class="ms-metric-value">' + percent(shown.success_rate) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">成功</div><div class="ms-metric-value">' + number(shown.success_count) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">错误</div><div class="ms-metric-value">' + number(shown.error_count) + '</div></div></div>' +
+      '<div class="ms-mapping"><span class="ms-mapping-label">映射</span><span>' + mappingSummary(shown.mappings) + '</span></div>' +
       timeline(shown.slot_data) +
       '<div class="ms-card-foot"><span>' + (selected ? '渠道状态：' + escapeHtml(selected.account_status) : '最近请求：' + escapeHtml(formatTime(model.last_request_at))) + '</span>' +
       '<span>窗口：' + state.hours + ' 小时</span></div></article>';
@@ -174,6 +183,7 @@
       '<div class="ms-metric"><div class="ms-metric-label">成功率</div><div class="ms-metric-value">' + percent(channel.success_rate) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">成功</div><div class="ms-metric-value">' + number(channel.success_count) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">错误</div><div class="ms-metric-value">' + number(channel.error_count) + '</div></div></div>' +
+      '<div class="ms-mapping"><span class="ms-mapping-label">映射</span><span>' + mappingSummary(channel.mappings) + '</span></div>' +
       timeline(channel.slot_data) +
       '<div class="ms-card-foot"><span>最近请求：' + escapeHtml(formatTime(channel.last_request_at)) + '</span><span>' + state.hours + ' 小时</span></div></article>';
   }
@@ -184,7 +194,8 @@
     state.selectedModel = modelName;
     el.dialogTitle.textContent = model.display_name || model.model_name;
     el.dialogSummary.textContent = (model.channels || []).length + " 个渠道 · " +
-      number(model.total_requests) + " 次请求 · 成功率 " + percent(model.success_rate);
+      number(model.total_requests) + " 次请求 · 成功率 " + percent(model.success_rate) +
+      " · " + (model.mappings || []).length + " 种映射";
     el.dialogBody.innerHTML = (model.channels || []).length
       ? model.channels.map(accountCard).join("")
       : '<div class="ms-empty">暂无渠道明细</div>';

@@ -75,6 +75,8 @@ button, input, select { font: inherit; }
 .ms-metric { min-width: 0; }
 .ms-metric-label { color: var(--ms-muted); font-size: 11px; }
 .ms-metric-value { margin-top: 2px; font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ms-mapping { display: flex; gap: 8px; margin-top: 12px; color: var(--ms-muted); font-size: 12px; overflow-wrap: anywhere; }
+.ms-mapping-label { flex: 0 0 auto; color: var(--ms-text); font-weight: 650; }
 .ms-timeline { margin-top: 12px; }
 .ms-slots { display: flex; width: 100%; height: 10px; overflow: hidden; gap: 2px; }
 .ms-slot { flex: 1 1 0; min-width: 2px; height: 10px; border-radius: 2px; background: var(--ms-border); }

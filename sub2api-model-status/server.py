@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import threading
 import time
@@ -31,29 +32,35 @@ QUERY = r"""
 BEGIN READ ONLY;
 SET LOCAL statement_timeout = '30s';
 WITH events AS (
-  SELECT id, api_key_id, account_id, created_at, false AS failed,
-    CASE WHEN BTRIM(request_id) LIKE 'local:%' THEN 'request:' || SUBSTRING(BTRIM(request_id) FROM 7)
-         ELSE COALESCE('request:' || NULLIF(BTRIM(request_id), ''), 'usage:' || id)
+  SELECT u.id, u.api_key_id, u.account_id, u.created_at, false AS failed,
+    CASE WHEN BTRIM(u.request_id) LIKE 'local:%' THEN 'request:' || SUBSTRING(BTRIM(u.request_id) FROM 7)
+         ELSE COALESCE('request:' || NULLIF(BTRIM(u.request_id), ''), 'usage:' || u.id)
     END AS request_key,
-    COALESCE(NULLIF(BTRIM(requested_model), ''), NULLIF(BTRIM(model), '')) AS model_name
-  FROM usage_logs
-  WHERE created_at >= NOW() - make_interval(hours => :'hours'::integer)
-    AND created_at < NOW()
+    COALESCE(NULLIF(BTRIM(u.requested_model), ''), NULLIF(BTRIM(u.model), '')) AS model_name,
+    COALESCE(NULLIF(BTRIM(to_jsonb(u)->>'upstream_model'), ''),
+             NULLIF(BTRIM(to_jsonb(u)->>'upstream_response_model'), '')) AS upstream_model,
+    NULLIF(BTRIM(to_jsonb(u)->>'model_mapping_chain'), '') AS mapping_chain
+  FROM usage_logs AS u
+  WHERE u.created_at >= NOW() - make_interval(hours => :'hours'::integer)
+    AND u.created_at < NOW()
   UNION ALL
-  SELECT id, api_key_id, account_id, created_at, true AS failed,
-    CASE WHEN request_type = 3 THEN 'ws-error:' || id
-         WHEN NULLIF(BTRIM(client_request_id), '') IS NOT NULL THEN 'request:client:' || BTRIM(client_request_id)
-         ELSE COALESCE('request:' || NULLIF(BTRIM(request_id), ''), 'error:' || id)
+  SELECT o.id, o.api_key_id, o.account_id, o.created_at, true AS failed,
+    CASE WHEN o.request_type = 3 THEN 'ws-error:' || o.id
+         WHEN NULLIF(BTRIM(o.client_request_id), '') IS NOT NULL THEN 'request:client:' || BTRIM(o.client_request_id)
+         ELSE COALESCE('request:' || NULLIF(BTRIM(o.request_id), ''), 'error:' || o.id)
     END AS request_key,
-    COALESCE(NULLIF(BTRIM(requested_model), ''), NULLIF(BTRIM(model), '')) AS model_name
-  FROM ops_error_logs
-  WHERE created_at >= NOW() - make_interval(hours => :'hours'::integer)
-    AND created_at < NOW()
-    AND (COALESCE(status_code, 0) >= 400 OR error_type = 'cyber_policy')
-    AND NOT COALESCE(is_count_tokens, false)
+    COALESCE(NULLIF(BTRIM(o.requested_model), ''), NULLIF(BTRIM(o.model), '')) AS model_name,
+    COALESCE(NULLIF(BTRIM(to_jsonb(o)->>'upstream_model'), ''),
+             NULLIF(BTRIM(to_jsonb(o)->>'upstream_response_model'), '')) AS upstream_model,
+    NULLIF(BTRIM(to_jsonb(o)->>'model_mapping_chain'), '') AS mapping_chain
+  FROM ops_error_logs AS o
+  WHERE o.created_at >= NOW() - make_interval(hours => :'hours'::integer)
+    AND o.created_at < NOW()
+    AND (COALESCE(o.status_code, 0) >= 400 OR o.error_type = 'cyber_policy')
+    AND NOT COALESCE(o.is_count_tokens, false)
 ), requests AS (
   SELECT DISTINCT ON (api_key_id, request_key, model_name)
-    account_id, model_name, failed, created_at
+    account_id, model_name, upstream_model, mapping_chain, failed, created_at
   FROM events
   WHERE model_name IS NOT NULL
   ORDER BY api_key_id, request_key, model_name, failed DESC, created_at DESC, id DESC
@@ -62,13 +69,13 @@ WITH events AS (
     (FLOOR(EXTRACT(EPOCH FROM created_at) / (:'slot_seconds'::integer)) * :'slot_seconds'::integer)::bigint AS bucket_epoch
   FROM requests r
 ), grouped AS (
-  SELECT account_id, model_name, bucket_epoch,
+  SELECT account_id, model_name, upstream_model, mapping_chain, bucket_epoch,
     COUNT(*)::bigint AS request_count,
     COUNT(*) FILTER (WHERE NOT failed)::bigint AS success_count,
     COUNT(*) FILTER (WHERE failed)::bigint AS error_count,
     MAX(created_at) AS last_request_at
   FROM bucketed
-  GROUP BY account_id, model_name, bucket_epoch
+  GROUP BY account_id, model_name, upstream_model, mapping_chain, bucket_epoch
 ), enriched AS (
   SELECT g.*,
     CASE
@@ -94,6 +101,7 @@ WITH events AS (
 SELECT row_to_json(result)::text
 FROM (
   SELECT model_name, account_id, account_name, platform, account_status,
+    upstream_model, mapping_chain,
     bucket_epoch, request_count, success_count, error_count,
     EXTRACT(EPOCH FROM last_request_at)::bigint AS last_request_epoch
   FROM enriched
@@ -183,6 +191,54 @@ def status_for(rate: float, requests: int) -> str:
     return "red"
 
 
+def text_value(value: object) -> str:
+    return str(value).strip() if value is not None else ""
+
+
+def mapping_for(row: dict, model_name: str) -> tuple[str, str, str | None]:
+    """Return a stable aggregation key, display label, and upstream target."""
+    upstream = text_value(row.get("upstream_model"))
+    chain = text_value(row.get("mapping_chain"))
+    if chain and chain.casefold() != model_name.casefold():
+        parts = [part.strip() for part in re.split(r"(?:→|->)", chain)]
+        if len(parts) == 2 and parts[0].casefold() == model_name.casefold():
+            target = upstream or parts[1]
+            if target and parts[1].casefold() == target.casefold():
+                return "target:" + target.casefold(), f"{model_name}→{target}", target
+        # Keep the recorded chain so multi-hop redirects remain visible.
+        return "chain:" + chain, chain, upstream or None
+    if upstream and upstream.casefold() != model_name.casefold():
+        label = f"{model_name}→{upstream}"
+        return "target:" + upstream.casefold(), label, upstream
+    return "direct", "直连", None
+
+
+def new_mapping(label: str, upstream: str | None) -> dict:
+    return {
+        "mapping_label": label,
+        "upstream_model": upstream,
+        "total_requests": 0,
+        "success_count": 0,
+        "error_count": 0,
+        "timeline_slots": {},
+    }
+
+
+def add_counts(target: dict, counts: list[int], bucket: int) -> None:
+    target["total_requests"] += counts[0]
+    target["success_count"] += counts[1]
+    target["error_count"] += counts[2]
+    current = target["timeline_slots"].setdefault(bucket, [0, 0, 0])
+    for index, value in enumerate(counts):
+        current[index] += value
+
+
+def finish_mapping(mapping: dict, now_epoch: int, slot_seconds: int, slot_count: int) -> None:
+    mapping["success_rate"] = percentage(mapping["success_count"], mapping["total_requests"])
+    mapping["current_status"] = status_for(mapping["success_rate"], mapping["total_requests"])
+    mapping["slot_data"] = series_for(mapping.pop("timeline_slots"), now_epoch, slot_seconds, slot_count)
+
+
 def series_for(slot_map: dict[int, list[int]], now_epoch: int, slot_seconds: int, slot_count: int) -> list[dict]:
     last_bucket = now_epoch // slot_seconds * slot_seconds
     first_bucket = last_bucket - (slot_count - 1) * slot_seconds
@@ -218,6 +274,7 @@ def build_status(rows: list[dict], hours: int) -> dict:
             "success_count": 0,
             "error_count": 0,
             "channels": {},
+            "mappings": {},
             "timeline_slots": {},
             "last_request_epoch": 0,
         })
@@ -231,10 +288,14 @@ def build_status(rows: list[dict], hours: int) -> dict:
             "total_requests": 0,
             "success_count": 0,
             "error_count": 0,
+            "mappings": {},
             "timeline_slots": {},
             "last_request_epoch": 0,
         })
         counts = [int(row["request_count"]), int(row["success_count"]), int(row["error_count"])]
+        mapping_key, mapping_label, upstream_model = mapping_for(row, model_name)
+        model_mapping = model["mappings"].setdefault(mapping_key, new_mapping(mapping_label, upstream_model))
+        channel_mapping = channel["mappings"].setdefault(mapping_key, new_mapping(mapping_label, upstream_model))
         model["total_requests"] += counts[0]
         model["success_count"] += counts[1]
         model["error_count"] += counts[2]
@@ -242,6 +303,8 @@ def build_status(rows: list[dict], hours: int) -> dict:
         channel["success_count"] += counts[1]
         channel["error_count"] += counts[2]
         bucket = int(row["bucket_epoch"])
+        add_counts(model_mapping, counts, bucket)
+        add_counts(channel_mapping, counts, bucket)
         for target in (model["timeline_slots"], channel["timeline_slots"]):
             current = target.setdefault(bucket, [0, 0, 0])
             for i, value in enumerate(counts):
@@ -257,12 +320,22 @@ def build_status(rows: list[dict], hours: int) -> dict:
         model["channel_count"] = len(model["channels"])
         model["last_request_at"] = model.pop("last_request_epoch")
         model["slot_data"] = series_for(model.pop("timeline_slots"), now_epoch, slot_seconds, slot_count)
+        mappings = []
+        for mapping in model.pop("mappings").values():
+            finish_mapping(mapping, now_epoch, slot_seconds, slot_count)
+            mappings.append(mapping)
+        model["mappings"] = sorted(mappings, key=lambda entry: (-entry["total_requests"], entry["mapping_label"].casefold()))
         channels = []
         for channel in model.pop("channels").values():
             channel["success_rate"] = percentage(channel["success_count"], channel["total_requests"])
             channel["current_status"] = status_for(channel["success_rate"], channel["total_requests"])
             channel["last_request_at"] = channel.pop("last_request_epoch")
             channel["slot_data"] = series_for(channel.pop("timeline_slots"), now_epoch, slot_seconds, slot_count)
+            mappings = []
+            for mapping in channel.pop("mappings").values():
+                finish_mapping(mapping, now_epoch, slot_seconds, slot_count)
+                mappings.append(mapping)
+            channel["mappings"] = sorted(mappings, key=lambda entry: (-entry["total_requests"], entry["mapping_label"].casefold()))
             channels.append(channel)
         model["channels"] = sorted(channels, key=lambda entry: (-entry["total_requests"], entry["channel_name"]))
         output.append(model)

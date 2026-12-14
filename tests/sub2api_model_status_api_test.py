@@ -95,6 +95,30 @@ class ApiTests(unittest.TestCase):
         self.assertIn("https://new.example.test", headers["Content-Security-Policy"])
         self.assertEqual(self.request("/server.py")[0], 404)
 
+    def test_mapping_breakdown_keeps_requested_model(self):
+        rows = [
+            {
+                "model_name": "gpt-5.6-sol", "account_id": 1, "account_name": "mapped (#1)",
+                "platform": "openai", "account_status": "正常", "upstream_model": "gpt-6.1-sol",
+                "mapping_chain": "gpt-5.6-sol→gpt-6.1-sol", "bucket_epoch": 100,
+                "request_count": 2, "success_count": 2, "error_count": 0, "last_request_epoch": 120,
+            },
+            {
+                "model_name": "gpt-5.6-sol", "account_id": 1, "account_name": "mapped (#1)",
+                "platform": "openai", "account_status": "正常", "upstream_model": "gpt-5.6-sol",
+                "mapping_chain": None, "bucket_epoch": 200,
+                "request_count": 1, "success_count": 0, "error_count": 1, "last_request_epoch": 220,
+            },
+        ]
+        payload = status.build_status(rows, 1)
+        self.assertEqual([model["model_name"] for model in payload["models"]], ["gpt-5.6-sol"])
+        model = payload["models"][0]
+        self.assertEqual((model["total_requests"], model["success_count"], model["error_count"]), (3, 2, 1))
+        mappings = {mapping["mapping_label"]: mapping for mapping in model["mappings"]}
+        self.assertEqual(mappings["gpt-5.6-sol→gpt-6.1-sol"]["total_requests"], 2)
+        self.assertEqual(mappings["直连"]["error_count"], 1)
+        self.assertEqual(model["channels"][0]["mappings"], model["mappings"])
+
 
 class NginxTests(unittest.TestCase):
     def test_routes_are_idempotent_and_reversible(self):

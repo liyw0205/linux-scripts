@@ -77,6 +77,7 @@ CREATE TABLE accounts (
 CREATE TABLE usage_logs (
   id bigserial PRIMARY KEY, api_key_id bigint, account_id bigint,
   request_id text, requested_model text, model text,
+  upstream_model text, upstream_response_model text, model_mapping_chain text,
   created_at timestamptz DEFAULT NOW() - INTERVAL '1 minute'
 );
 CREATE TABLE ops_error_logs (
@@ -110,6 +111,8 @@ INSERT INTO usage_logs (api_key_id,account_id,request_id,requested_model,model) 
  (1,1,'legacy','   ','legacy-model'),
  (1,2,'escaped',E'<script>alert(1)</script>&|\nmodel','other'),
  (1,1,'no-model','',NULL);
+INSERT INTO usage_logs (api_key_id,account_id,request_id,requested_model,model,upstream_model,model_mapping_chain) VALUES
+ (1,1,'mapped-ok','mapped-model','mapped-model','mapped-upstream','mapped-model→mapped-upstream');
 INSERT INTO ops_error_logs (api_key_id,account_id,request_id,requested_model,model,status_code,error_type,is_count_tokens) VALUES
  (1,2,'ok-1','gpt-6-luna','gpt-6-luna',200,'upstream_error',false),
  (1,2,'billed-failure','gpt-6-luna','gpt-6-luna',502,'upstream_error',false),
@@ -123,6 +126,8 @@ INSERT INTO ops_error_logs (api_key_id,account_id,request_id,requested_model,mod
  (1,1,'recovered-only','gpt-6-luna','gpt-6-luna',200,'upstream_error',false),
  (1,1,'legacy-error',NULL,'legacy-model',500,'upstream_error',false),
  (1,1,'non-sla-200','gpt-6-luna','gpt-6-luna',200,'upstream_error',false);
+INSERT INTO ops_error_logs (api_key_id,account_id,request_id,requested_model,model,upstream_model,status_code,error_type,is_count_tokens) VALUES
+ (1,1,'mapped-error','mapped-model','mapped-model','mapped-upstream',502,'upstream_error',false);
 INSERT INTO usage_logs (api_key_id,account_id,request_id,model,created_at) VALUES
  (1,1,'old','outside-window',NOW()-INTERVAL '25 hours'),
  (1,1,'future','outside-window',NOW()+INTERVAL '1 hour');
@@ -153,6 +158,7 @@ out="$(run model-status --model legacy-model)"
 assert_contains "$out" '|2|1|1|50.00%|'
 assert_contains "$(run model-status --model threshold-95)" '|20|19|1|95.00%|正常|'
 assert_contains "$(run model-status --model threshold-80)" '|5|4|1|80.00%|不稳定|'
+assert_contains "$(run model-status --model mapped-model)" '|2|1|1|50.00%|'
 assert_contains "$(run model-status --model prefixed-ids)" '|2|0|2|0.00%|'
 assert_contains "$(run model-status --model ws-errors)" '|2|0|2|0.00%|'
 [ -z "$(run model-status --model "x' OR 1=1 --")" ]
@@ -217,6 +223,11 @@ assert sum(channel['total_requests'] for channel in model['channels']) == model[
 assert models['threshold-95']['current_status'] == 'green'
 assert models['threshold-80']['current_status'] == 'yellow'
 assert models['ws-errors']['error_count'] == 2
+mapped = models['mapped-model']
+assert mapped['total_requests'] == 2
+mapping_totals = {entry['mapping_label']: entry['total_requests'] for entry in mapped['mappings']}
+assert mapping_totals == {'mapped-model→mapped-upstream': 2}, mapping_totals
+assert mapped['channels'][0]['mappings'][0]['upstream_model'] == 'mapped-upstream'
 assert 'outside-window' not in models
 states = {channel['account_status'] for model in models.values() for channel in model['channels']}
 assert {'已删除', '已过期', '限流中', '过载中', '临时禁用', '不可调度', 'disabled'} <= states
