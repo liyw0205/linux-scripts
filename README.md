@@ -477,12 +477,22 @@ sub2api log
 sub2api log -f
 sub2api restart
 sub2api update
+sub2api model-status --hours 24
+sub2api model-status-page
+sub2api model-status --model gpt-6-luna --account 12
+sub2api model-status-page --remove
 ```
 
 说明：
 
 - 脚本不生成 `docker-compose.yml`，需要先准备好 `/root/sub2api-manual/docker-compose.yml`。
 - `update` 会在 `sub2api-postgres` 容器运行时先执行 `pg_dump` 到应用目录，再拉取并重建 `sub2api` 应用容器。
+- `model-status` 按请求模型和账号汇总请求数、成功数、错误数、成功率。优先使用 `requested_model`，历史记录回退到 `model`；支持 `--hours 1-720`、`--model NAME`、`--account ID`。
+- 统计口径：按 API Key、请求 ID 和请求模型去重，兼容用量记录的 `local:` / `client:` 前缀；同一请求同时出现用量和最终错误记录时优先计为错误，并归到最后的错误账号。缺少请求 ID 的日志逐条统计。WebSocket 错误按日志逐条统计，避免同一连接的不同轮次被合并；现有日志不能可靠关联每个 WS 错误与已计费用量，也无法关联某些旧版本使用上游 ID 的记录。失败采用 Sub2API 请求错误口径（`status_code >= 400` 或 `cyber_policy`），排除 `count_tokens` 探测；重试后恢复的 2xx 上游错误不会重复计入。窗口内无模型名称的日志不展示；未落库、被监控规则过滤和非 SLA 的 2xx 带内错误无法从该口径还原。
+- `model-status-page` 部署交互式模型状态页，提供模型搜索、1 小时至 30 天时间范围、渠道筛选、刷新、成功率状态条和按模型展开的渠道详情。页面按窗口内去重后的请求统计，成功率至少 95% 为正常、80% 至不足 95% 为不稳定、低于 80% 为故障；账号当前调度状态单独显示。
+- 状态页由只读查询服务提供，接口每次请求都会用 Sub2API 的 `/api/v1/auth/me` 校验管理员身份；统计接口仅开放给管理员。服务使用 Docker 网络网关监听，不映射公网端口。菜单地址默认从数据库 `settings.api_base_url` 读取并拼接 `/sub2api-model-status`，不再写死域名；也可用 `SUB2API_PUBLIC_BASE_URL` 或 `SUB2API_MODEL_STATUS_MENU_URL` 覆盖。页面通过该地址所在的反向代理或 Tunnel 发布，NewAPI Nginx 路由仍会按原配置维护，不重启 Sub2API。
+- 页面资源部署到 `/root/sub2api-manual/model-status`，服务由 `sub2api-model-status-ui.service` 管理。首次菜单备份保存在 `settings.sub2api_model_status_menu_backup`；Nginx 配置备份为 `nginx.conf.before-sub2api-model-status`。部署时会停用旧的 Markdown 快照定时器。重复执行保持幂等；`--remove` 会移除本功能菜单和 Nginx 路由，并停止状态服务，保留资源和备份。
+- `deploy` 会安装 `sub2api.sh` 及相邻 `sub2api-model-status/` 资源。`model-status-page` 默认从 `settings.api_base_url` 生成页面地址；可用 `SUB2API_PUBLIC_BASE_URL` 指定公共基地址，或用 `SUB2API_MODEL_STATUS_MENU_URL` 指定完整的 `/sub2api-model-status` 地址（支持域名、IPv4/IPv6 和端口）。`SUB2API_MODEL_STATUS_NGINX_CONF` 覆盖 NewAPI Nginx 配置路径，`SUB2API_MODEL_STATUS_PORT` 覆盖状态服务监听端口。部署要求服务器上有运行中的 `sub2api`、`new-api-proxy`、Docker 和 systemd。
 - `deploy` 只安装快捷命令，不要求 Compose 文件已存在；可用 `SUB2API_INSTALL_PATH` 覆盖安装路径。
 
 ## 常见组合

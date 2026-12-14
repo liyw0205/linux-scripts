@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Sub2API 模型状态</title>
+  <link rel="stylesheet" href="/sub2api-model-status/styles.css">
+  <script src="/sub2api-model-status/app.js" defer></script>
+</head>
+<body>
+  <main class="ms-root" id="ms-root">
+    <header class="ms-header">
+      <div class="ms-heading">
+        <h1>模型状态</h1>
+        <p id="ms-updated" class="ms-muted">正在加载</p>
+      </div>
+      <div class="ms-toolbar">
+        <div class="ms-controls">
+          <input class="ms-input" id="ms-search" type="search" placeholder="搜索模型" aria-label="搜索模型">
+          <select class="ms-select" id="ms-window" aria-label="统计时间范围">
+            <option value="1">最近 1 小时</option>
+            <option value="6">最近 6 小时</option>
+            <option value="24" selected>最近 24 小时</option>
+            <option value="168">最近 7 天</option>
+            <option value="720">最近 30 天</option>
+          </select>
+          <select class="ms-select" id="ms-channel" aria-label="渠道筛选">
+            <option value="">全部渠道</option>
+          </select>
+        </div>
+        <div class="ms-refresh-row">
+          <span id="ms-error" class="ms-error" role="status" hidden></span>
+          <button class="ms-button" id="ms-refresh" type="button" title="刷新模型状态">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 6M4 12l2 6a7 7 0 0 0 12.4-3"/></svg>
+            <span>刷新</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <section class="ms-stats" aria-label="模型状态汇总">
+      <div class="ms-stat"><span>模型数量</span><strong id="ms-model-count">-</strong></div>
+      <div class="ms-stat"><span>总请求</span><strong id="ms-request-count">-</strong></div>
+      <div class="ms-stat"><span>平均成功率</span><strong id="ms-success-rate">-</strong></div>
+      <div class="ms-stat"><span>异常模型</span><strong id="ms-unhealthy-count">-</strong><small id="ms-healthy-count">正常 0</small></div>
+    </section>
+
+    <div id="ms-empty" class="ms-empty" hidden></div>
+    <section id="ms-grid" class="ms-grid" aria-label="模型状态列表"></section>
+  </main>
+
+  <dialog class="ms-dialog" id="ms-dialog" aria-labelledby="ms-dialog-title">
+    <header class="ms-dialog-header">
+      <div>
+        <h2 id="ms-dialog-title">模型渠道详情</h2>
+        <p class="ms-muted" id="ms-dialog-summary"></p>
+      </div>
+      <button class="ms-icon-button" id="ms-close" type="button" aria-label="关闭详情" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="ms-dialog-body" id="ms-dialog-body"></div>
+  </dialog>
+</body>
+</html>
