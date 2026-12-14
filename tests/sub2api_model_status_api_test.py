@@ -88,6 +88,11 @@ class ApiTests(unittest.TestCase):
         code, body, _ = self.request("/sub2api-model-status/index.html?token=must-not-be-logged")
         self.assertEqual(code, 200)
         self.assertIn(b"ms-window", body)
+        code, _, headers = self.request(
+            "/sub2api-model-status?src_host=https%3A%2F%2Fnew.example.test"
+        )
+        self.assertEqual(code, 200)
+        self.assertIn("https://new.example.test", headers["Content-Security-Policy"])
         self.assertEqual(self.request("/server.py")[0], 404)
 
 

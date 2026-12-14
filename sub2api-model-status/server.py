@@ -14,7 +14,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
 
 ROOT = Path(os.environ.get("SUB2API_STATUS_DIR", "/root/sub2api-manual/model-status"))
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
@@ -111,6 +111,30 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, value: dict) -> None
     handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
     handler.wfile.write(payload)
+
+
+def frame_ancestors(query: str) -> str:
+    """Allow the parent origin supplied by Sub2API's embedded-page wrapper."""
+    origins = {"'self'", FRAME_ORIGIN}
+    params = parse_qs(query)
+    for key in ("src_host", "src_url"):
+        raw = params.get(key, [""])[0].strip()
+        if not raw:
+            continue
+        try:
+            parsed = urlsplit(raw)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+            ):
+                continue
+            # Only the origin is relevant to frame-ancestors; discard path/query data.
+            origins.add(urlunsplit((parsed.scheme, parsed.netloc, "", "", "")))
+        except ValueError:
+            continue
+    return " ".join(sorted(origins))
 
 
 def is_admin(token: str) -> bool:
@@ -284,7 +308,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors " + FRAME_ORIGIN)
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors " + frame_ancestors(parsed.query))
         self.end_headers()
         self.wfile.write(payload)
 
