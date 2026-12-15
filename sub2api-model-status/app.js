@@ -26,7 +26,9 @@
     modelCount: document.getElementById("ms-model-count"),
     requestCount: document.getElementById("ms-request-count"),
     totalTokens: document.getElementById("ms-total-tokens"),
+    totalTokenBreakdown: document.getElementById("ms-total-token-breakdown"),
     filteredTokens: document.getElementById("ms-filtered-tokens"),
+    filteredTokenBreakdown: document.getElementById("ms-filtered-token-breakdown"),
     successRate: document.getElementById("ms-success-rate"),
     unhealthyCount: document.getElementById("ms-unhealthy-count"),
     healthyCount: document.getElementById("ms-healthy-count"),
@@ -58,6 +60,12 @@
       }
     }
     return number(count);
+  }
+
+  function tokenBreakdownHtml(input, output, cache) {
+    var cacheRate = input > 0 ? (cache / input * 100).toFixed(1) + "%" : "—";
+    return '<span>输入 ' + formatTokens(input) + '</span><span>输出 ' + formatTokens(output) +
+      '</span><span>缓存 ' + formatTokens(cache) + '</span><span>缓存率 ' + cacheRate + '</span>';
   }
 
   function tokenMetrics(status) {
@@ -199,19 +207,28 @@
       acc.requests += Number(source.total_requests || 0);
       acc.success += Number(source.success_count || 0);
       acc.tokens += Number(source.total_tokens || 0);
+      acc.inputTokens += Number(source.input_tokens || 0);
+      acc.outputTokens += Number(source.output_tokens || 0);
+      acc.cacheTokens += Number(source.cache_tokens || 0);
       if (source.current_status === "green") acc.healthy += 1;
       else acc.unhealthy += 1;
       return acc;
-    }, { requests: 0, success: 0, tokens: 0, healthy: 0, unhealthy: 0 });
-    var allTokens = state.models.reduce(function (sum, model) {
-      return sum + Number(model.total_tokens || 0);
-    }, 0);
+    }, { requests: 0, success: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheTokens: 0, healthy: 0, unhealthy: 0 });
+    var allTokens = state.models.reduce(function (acc, model) {
+      acc.total += Number(model.total_tokens || 0);
+      acc.input += Number(model.input_tokens || 0);
+      acc.output += Number(model.output_tokens || 0);
+      acc.cache += Number(model.cache_tokens || 0);
+      return acc;
+    }, { total: 0, input: 0, output: 0, cache: 0 });
     el.modelCount.textContent = number(items.length);
     el.requestCount.textContent = number(stats.requests);
-    el.totalTokens.textContent = formatTokens(allTokens);
-    el.totalTokens.title = number(allTokens) + " tokens";
+    el.totalTokens.textContent = formatTokens(allTokens.total);
+    el.totalTokens.title = number(allTokens.total) + " tokens";
+    el.totalTokenBreakdown.innerHTML = tokenBreakdownHtml(allTokens.input, allTokens.output, allTokens.cache);
     el.filteredTokens.textContent = formatTokens(stats.tokens);
     el.filteredTokens.title = number(stats.tokens) + " tokens";
+    el.filteredTokenBreakdown.innerHTML = tokenBreakdownHtml(stats.inputTokens, stats.outputTokens, stats.cacheTokens);
     el.successRate.textContent = percent(stats.requests ? stats.success * 100 / stats.requests : 100);
     el.unhealthyCount.textContent = number(stats.unhealthy);
     el.healthyCount.textContent = "正常 " + number(stats.healthy);
