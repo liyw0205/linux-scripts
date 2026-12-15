@@ -25,6 +25,8 @@
     empty: document.getElementById("ms-empty"),
     modelCount: document.getElementById("ms-model-count"),
     requestCount: document.getElementById("ms-request-count"),
+    totalTokens: document.getElementById("ms-total-tokens"),
+    filteredTokens: document.getElementById("ms-filtered-tokens"),
     successRate: document.getElementById("ms-success-rate"),
     unhealthyCount: document.getElementById("ms-unhealthy-count"),
     healthyCount: document.getElementById("ms-healthy-count"),
@@ -45,8 +47,46 @@
     return new Intl.NumberFormat().format(Number(value || 0));
   }
 
+  function formatTokens(value) {
+    var count = Math.max(0, Number(value) || 0);
+    var units = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+    for (var i = 0; i < units.length; i += 1) {
+      if (count >= units[i][0]) {
+        var scaled = count / units[i][0];
+        return (scaled >= 100 ? Math.round(scaled) : Math.round(scaled * 10) / 10)
+          .toString() + units[i][1];
+      }
+    }
+    return number(count);
+  }
+
+  function tokenMetrics(status) {
+    var input = Number(status.input_tokens || 0);
+    var output = Number(status.output_tokens || 0);
+    var cache = Number(status.cache_tokens || 0);
+    var total = Number(status.total_tokens == null ? input + output : status.total_tokens);
+    var cacheRate = input > 0 ? (cache / input * 100).toFixed(1) + "%" : "—";
+    var exact = "总 Token " + number(total) + " · 输入 " + number(input) +
+      " · 输出 " + number(output) + " · 缓存 " + number(cache) + " · 缓存率 " + cacheRate;
+    return '<div class="ms-token-summary" title="' + escapeHtml(exact) + '">' +
+      '<div class="ms-token-total"><span>总 Token</span><div class="ms-token-value"><strong>' + formatTokens(total) +
+      '</strong><span class="ms-token-rate">缓存率 ' + cacheRate + '</span></div></div>' +
+      '<div class="ms-token-breakdown"><span>输入 ' + formatTokens(input) + '</span><span>输出 ' +
+      formatTokens(output) + '</span><span>缓存 ' + formatTokens(cache) + '</span></div></div>';
+  }
+
   function percent(value) {
     return (Number.isFinite(Number(value)) ? Number(value) : 100).toFixed(1) + "%";
+  }
+
+  function latencyMetrics(status) {
+    var first = Number(status.recent_avg_first_response_time || 0);
+    var speed = Number(status.recent_avg_output_token_speed || 0);
+    return '<div class="ms-latency"><span>近期平均首字延迟：' +
+      (first > 0 ? (first / 1000).toFixed(2).replace(/0+$/, "").replace(/\.$/, "") + " s" : "-") +
+      '</span><span>近期平均输出速度：' +
+      (speed > 0 ? (speed >= 10 ? Math.round(speed) : speed.toFixed(1).replace(/\.0$/, "")) + " token/s" : "-") +
+      "</span></div>";
   }
 
   function statusInfo(key) {
@@ -105,8 +145,10 @@
       '<div class="ms-metric"><div class="ms-metric-label">成功率</div><div class="ms-metric-value">' + percent(shown.success_rate) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">成功</div><div class="ms-metric-value">' + number(shown.success_count) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">错误</div><div class="ms-metric-value">' + number(shown.error_count) + '</div></div></div>' +
+      tokenMetrics(shown) +
       '<div class="ms-mapping"><span class="ms-mapping-label">映射</span><span>' + mappingSummary(shown.mappings) + '</span></div>' +
       timeline(shown.slot_data) +
+      latencyMetrics(shown) +
       '<div class="ms-card-foot"><span>' + (selected ? '渠道状态：' + escapeHtml(selected.account_status) : '最近请求：' + escapeHtml(formatTime(model.last_request_at))) + '</span>' +
       '<span>窗口：' + state.hours + ' 小时</span></div></article>';
   }
@@ -156,12 +198,20 @@
       var source = selected || model;
       acc.requests += Number(source.total_requests || 0);
       acc.success += Number(source.success_count || 0);
+      acc.tokens += Number(source.total_tokens || 0);
       if (source.current_status === "green") acc.healthy += 1;
       else acc.unhealthy += 1;
       return acc;
-    }, { requests: 0, success: 0, healthy: 0, unhealthy: 0 });
+    }, { requests: 0, success: 0, tokens: 0, healthy: 0, unhealthy: 0 });
+    var allTokens = state.models.reduce(function (sum, model) {
+      return sum + Number(model.total_tokens || 0);
+    }, 0);
     el.modelCount.textContent = number(items.length);
     el.requestCount.textContent = number(stats.requests);
+    el.totalTokens.textContent = formatTokens(allTokens);
+    el.totalTokens.title = number(allTokens) + " tokens";
+    el.filteredTokens.textContent = formatTokens(stats.tokens);
+    el.filteredTokens.title = number(stats.tokens) + " tokens";
     el.successRate.textContent = percent(stats.requests ? stats.success * 100 / stats.requests : 100);
     el.unhealthyCount.textContent = number(stats.unhealthy);
     el.healthyCount.textContent = "正常 " + number(stats.healthy);
@@ -183,8 +233,10 @@
       '<div class="ms-metric"><div class="ms-metric-label">成功率</div><div class="ms-metric-value">' + percent(channel.success_rate) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">成功</div><div class="ms-metric-value">' + number(channel.success_count) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">错误</div><div class="ms-metric-value">' + number(channel.error_count) + '</div></div></div>' +
+      tokenMetrics(channel) +
       '<div class="ms-mapping"><span class="ms-mapping-label">映射</span><span>' + mappingSummary(channel.mappings) + '</span></div>' +
       timeline(channel.slot_data) +
+      latencyMetrics(channel) +
       '<div class="ms-card-foot"><span>最近请求：' + escapeHtml(formatTime(channel.last_request_at)) + '</span><span>' + state.hours + ' 小时</span></div></article>';
   }
 
@@ -195,7 +247,7 @@
     el.dialogTitle.textContent = model.display_name || model.model_name;
     el.dialogSummary.textContent = (model.channels || []).length + " 个渠道 · " +
       number(model.total_requests) + " 次请求 · 成功率 " + percent(model.success_rate) +
-      " · " + (model.mappings || []).length + " 种映射";
+      " · " + (model.mappings || []).length + " 种映射 · " + formatTokens(model.total_tokens) + " Token";
     el.dialogBody.innerHTML = (model.channels || []).length
       ? model.channels.map(accountCard).join("")
       : '<div class="ms-empty">暂无渠道明细</div>';
@@ -218,20 +270,21 @@
     state.hours = Number(el.window.value) || 24;
     setLoading(true);
     el.error.hidden = true;
-    fetch("/api/enhancements/sub2api-model-status/status?hours=" + state.hours, {
+    fetch("/api/enhancements/model-status/embed/status/all?hours=" + state.hours, {
       headers: { Accept: "application/json", Authorization: "Bearer " + token },
       cache: "no-store"
     }).then(function (response) {
       return response.json().then(function (body) {
         if (!response.ok) throw new Error(body.message || ("HTTP " + response.status));
+        if (body.success === false) throw new Error(body.message || "状态数据加载失败");
         return body.data;
       });
-    }).then(function (data) {
-      state.models = Array.isArray(data.models) ? data.models : [];
+    }).then(function (models) {
+      state.models = Array.isArray(models) ? models : [];
       fillChannels();
       el.updated.textContent = "最近 " + state.hours + " 小时 · 更新于 " + new Intl.DateTimeFormat(undefined, {
         dateStyle: "short", timeStyle: "medium"
-      }).format(new Date(data.generated_at));
+      }).format(new Date());
       render();
     }).catch(function (error) {
       el.error.hidden = false;

@@ -1,0 +1,40 @@
+# sub2api.sh
+
+Sub2API 的 Docker Compose 服务栈管理、日志统计命令和交互式模型状态页部署工具。deploy 需要完整仓库，因为它还会复制相邻的 sub2api-model-status 资源目录。
+
+## 一键部署
+
+以下命令克隆仓库，安装管理命令和状态页资源，并部署模型状态页：
+
+    repo_dir="$(mktemp -d)" && git clone --depth 1 https://github.com/liyw0205/linux-scripts.git "$repo_dir" && sudo bash "$repo_dir/sub2api.sh" deploy && sudo /usr/local/bin/sub2api model-status-page
+
+如果只需安装管理命令和资源，可省略最后的 model-status-page。状态页部署要求 Sub2API、new-api-proxy、Docker 和 systemd 正在运行。
+
+默认目录为 /root/sub2api-manual，Compose 文件为 /root/sub2api-manual/docker-compose.yml，PostgreSQL 容器为 sub2api-postgres。
+
+## 常用命令
+
+    sudo sub2api status
+    sudo sub2api start
+    sudo sub2api stop
+    sudo sub2api log
+    sudo sub2api restart
+    sudo sub2api update
+    sudo sub2api model-status --hours 24
+    sudo sub2api model-status --model gpt-6-luna --account 12
+    sudo sub2api model-status-page
+    sudo sub2api model-status-page --remove
+
+update 会在 PostgreSQL 容器运行时先执行 pg_dump，再拉取并重建 Sub2API 应用容器。model-status 支持 1 至 720 小时，可按模型和账号筛选。
+
+## 模型状态统计口径
+
+状态统计优先采用 requested_model，旧记录回退到 model。按 API Key、请求 ID 和请求模型去重；同一请求同时有用量和最终错误记录时计为错误，并归属最后的错误账号。缺少请求 ID 的日志逐条计算，WebSocket 错误也按日志逐条计算。
+
+失败口径为 status_code >= 400 或 cyber_policy，并排除 count_tokens 探测。重试后恢复的 2xx 上游错误不重复计入。未落库、被监控规则过滤和非 SLA 的 2xx 带内错误无法从此统计还原。
+
+状态页支持 1 小时至 30 天范围、模型搜索、渠道筛选、状态时间条和渠道详情。它使用 /model-status 页面及 /api/enhancements/model-status/embed/{config,status/all} 接口；页面从请求模型归集直连和实际重定向链路，不把重定向目标拆成新请求模型。首字延迟取 first_token_ms，输出速度根据 output_tokens 和 duration_ms 计算。
+
+只读服务会用 Sub2API 的 /api/v1/auth/me 校验管理员身份；统计接口仅对管理员开放。服务监听 Docker 网络网关，不映射公网端口。菜单地址默认由 settings.api_base_url 生成，也可通过 SUB2API_PUBLIC_BASE_URL 或 SUB2API_MODEL_STATUS_MENU_URL 覆盖。
+
+部署资源位于 /root/sub2api-manual/model-status，服务名为 sub2api-model-status-ui.service。重复部署保持幂等；--remove 会移除菜单和 Nginx 路由并停止服务，保留资源和备份。

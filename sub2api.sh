@@ -124,7 +124,7 @@ if parsed.scheme not in {"http", "https"} or not parsed.netloc or not host:
     raise SystemExit(1)
 if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
     raise SystemExit(1)
-if parsed.path.rstrip("/") != "/sub2api-model-status":
+if parsed.path.rstrip("/") not in {"/sub2api-model-status", "/model-status"}:
     raise SystemExit(1)
 try:
     ipaddress.ip_address(host)
@@ -134,7 +134,7 @@ except ValueError:
 if port is not None and not (1 <= port <= 65535):
     raise SystemExit(1)
 origin = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
-print(origin.rstrip("/") + "/sub2api-model-status")
+print(origin.rstrip("/") + "/model-status")
 PY
 }
 
@@ -147,11 +147,22 @@ print(urlunsplit((parsed.scheme, parsed.netloc, "", "", "")))
 PY
 }
 
+model_status_menu_host() {
+  python3 - "$1" <<'PY'
+from urllib.parse import urlsplit
+import sys
+host = urlsplit(sys.argv[1]).hostname
+if not host:
+    raise SystemExit(1)
+print(f"[{host}]" if ":" in host else host)
+PY
+}
+
 resolve_model_status_menu_url() {
   local base raw
   if [ -n "$MODEL_STATUS_MENU_URL" ]; then
     MODEL_STATUS_MENU_URL="$(normalize_model_status_menu_url "$MODEL_STATUS_MENU_URL")" \
-      || die "SUB2API_MODEL_STATUS_MENU_URL must be an HTTP(S) /sub2api-model-status URL"
+      || die "SUB2API_MODEL_STATUS_MENU_URL must be an HTTP(S) /model-status URL"
     return
   fi
 
@@ -165,7 +176,7 @@ resolve_model_status_menu_url() {
   fi
   base="$(normalize_public_base_url "$base" 2>/dev/null || true)"
   [ -n "$base" ] || die "无法确定 Sub2API 公共地址，请设置 SUB2API_PUBLIC_BASE_URL 或 SUB2API_MODEL_STATUS_MENU_URL"
-  MODEL_STATUS_MENU_URL="$base/sub2api-model-status"
+  MODEL_STATUS_MENU_URL="$base/model-status"
 }
 
 model_status_sql() {
@@ -277,7 +288,7 @@ BEGIN
     END IF;
     IF item->>'id' = 'sub2api-model-status' THEN
       IF item->>'url' IS DISTINCT FROM 'md:sub2api-model-status'
-         AND COALESCE(item->>'url', '') !~ '^https?://[^/[:space:]]+/sub2api-model-status/?$' THEN
+         AND COALESCE(item->>'url', '') !~ '^https?://[^/[:space:]]+/(sub2api-model-status|model-status)/?$' THEN
         RAISE EXCEPTION 'menu ID sub2api-model-status is already used by a different page';
       END IF;
     ELSIF item->>'page_slug' = 'sub2api-model-status'
@@ -393,7 +404,7 @@ remove_model_status_ui() {
 }
 
 install_model_status_ui() {
-  local asset_dir target gateway file
+  local asset_dir target gateway file frame_ancestors
   asset_dir="$(model_status_asset_dir)"
   target="$APP_DIR/model-status"
   [ -d "$asset_dir" ] || die "model status assets not found: $asset_dir"
@@ -424,12 +435,23 @@ install_model_status_ui() {
 
   local frame_origin
   frame_origin="$(model_status_menu_origin "$MODEL_STATUS_MENU_URL")"
-  python3 - "$target" "$gateway" "$MODEL_STATUS_PORT" "$frame_origin" <<'PY'
+  local server_name
+  server_name="$(model_status_menu_host "$MODEL_STATUS_MENU_URL")" || die "cannot determine Sub2API model status host"
+  frame_ancestors="${SUB2API_FRAME_ANCESTORS:-}"
+  if [ -z "$frame_ancestors" ] && [ -f /etc/systemd/system/sub2api-model-status-ui.service ]; then
+    frame_ancestors="$(sed -n 's/^Environment=SUB2API_FRAME_ANCESTORS=//p' /etc/systemd/system/sub2api-model-status-ui.service | head -n 1)"
+  fi
+  python3 - "$target" "$gateway" "$MODEL_STATUS_PORT" "$frame_origin" "$frame_ancestors" <<'PY'
 import os
+import re
 import sys
 from pathlib import Path
 
-target, gateway, port, frame_origin = sys.argv[1:]
+target, gateway, port, frame_origin, raw_ancestors = sys.argv[1:]
+ancestors = [item.strip() for item in raw_ancestors.split(',') if item.strip()]
+if any(not re.fullmatch(r"https?://(?:\*\.)?[A-Za-z0-9.-]+(?::[0-9]{1,5})?", item) for item in ancestors):
+    raise SystemExit('SUB2API_FRAME_ANCESTORS must be comma-separated HTTP(S) origins')
+frame_ancestors = ','.join(ancestors)
 unit = Path('/etc/systemd/system/sub2api-model-status-ui.service')
 content = f"""[Unit]
 Description=Sub2API interactive model status page
@@ -443,7 +465,8 @@ WorkingDirectory={target}
 Environment=SUB2API_STATUS_DIR={target}
 Environment=SUB2API_AUTH_URL=http://127.0.0.1:6780/api/v1/auth/me
 Environment=SUB2API_FRAME_ORIGIN={frame_origin}
-Environment=SUB2API_STATUS_PATH_PREFIX=/sub2api-model-status
+Environment=SUB2API_FRAME_ANCESTORS={frame_ancestors}
+Environment=SUB2API_STATUS_PATH_PREFIX=/model-status
 Environment=LISTEN_HOST={gateway}
 Environment=LISTEN_PORT={port}
 Restart=always
@@ -463,7 +486,7 @@ PY
   systemctl enable --now sub2api-model-status-ui.service
   systemctl restart sub2api-model-status-ui.service
   systemctl is-active --quiet sub2api-model-status-ui.service || die "model status service failed to start"
-  python3 "$target/nginx_patch.py" install "$MODEL_STATUS_NGINX_CONF" --host "$gateway" --port "$MODEL_STATUS_PORT"
+  python3 "$target/nginx_patch.py" install "$MODEL_STATUS_NGINX_CONF" --host "$gateway" --port "$MODEL_STATUS_PORT" --server-name "$server_name"
   if ! docker exec new-api-proxy nginx -t; then
     python3 "$target/nginx_patch.py" remove "$MODEL_STATUS_NGINX_CONF"
     docker exec new-api-proxy nginx -t >/dev/null 2>&1 || true

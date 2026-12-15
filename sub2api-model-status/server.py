@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import gzip
 import mimetypes
 import os
 import re
@@ -22,11 +23,16 @@ LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8162"))
 AUTH_URL = os.environ.get("SUB2API_AUTH_URL", "http://127.0.0.1:6780/api/v1/auth/me")
 FRAME_ORIGIN = os.environ.get("SUB2API_FRAME_ORIGIN", "https://sub.0402051.xyz")
-STATUS_PATH_PREFIX = os.environ.get("SUB2API_STATUS_PATH_PREFIX", "/sub2api-model-status").rstrip("/") or "/sub2api-model-status"
+FRAME_ANCESTORS = tuple(filter(None, (part.strip() for part in os.environ.get("SUB2API_FRAME_ANCESTORS", "").split(","))))
+STATUS_PATH_PREFIX = os.environ.get("SUB2API_STATUS_PATH_PREFIX", "/model-status").rstrip("/") or "/model-status"
+LEGACY_STATUS_PATH_PREFIX = "/sub2api-model-status"
 POSTGRES_CONTAINER = os.environ.get("SUB2API_POSTGRES_CONTAINER", "sub2api-postgres")
 HOURS_OPTIONS = {1, 6, 24, 168, 720}
 CACHE: dict[int, tuple[float, dict]] = {}
+CACHE_TTL_SECONDS = 120
 CACHE_LOCK = threading.Lock()
+CACHE_READY = threading.Condition(CACHE_LOCK)
+CACHE_BUILDING: set[int] = set()
 
 QUERY = r"""
 BEGIN READ ONLY;
@@ -37,9 +43,18 @@ WITH events AS (
          ELSE COALESCE('request:' || NULLIF(BTRIM(u.request_id), ''), 'usage:' || u.id)
     END AS request_key,
     COALESCE(NULLIF(BTRIM(u.requested_model), ''), NULLIF(BTRIM(u.model), '')) AS model_name,
-    COALESCE(NULLIF(BTRIM(to_jsonb(u)->>'upstream_model'), ''),
-             NULLIF(BTRIM(to_jsonb(u)->>'upstream_response_model'), '')) AS upstream_model,
-    NULLIF(BTRIM(to_jsonb(u)->>'model_mapping_chain'), '') AS mapping_chain
+    COALESCE(NULLIF(BTRIM(u.upstream_model), ''),
+             NULLIF(BTRIM(u.upstream_response_model), '')) AS upstream_model,
+    NULLIF(BTRIM(u.model_mapping_chain), '') AS mapping_chain,
+    u.first_token_ms, u.input_tokens, u.output_tokens,
+    COALESCE(u.cache_read_tokens, 0)::bigint + COALESCE(
+      NULLIF(u.cache_creation_tokens, 0)::bigint,
+      COALESCE(u.cache_creation_5m_tokens, 0)::bigint +
+      COALESCE(u.cache_creation_1h_tokens, 0)::bigint +
+      COALESCE(u.cache_creation_30m_tokens, 0)::bigint +
+      COALESCE(u.cache_creation_12h_tokens, 0)::bigint, 0
+    ) AS cache_tokens,
+    u.duration_ms, u.stream
   FROM usage_logs AS u
   WHERE u.created_at >= NOW() - make_interval(hours => :'hours'::integer)
     AND u.created_at < NOW()
@@ -50,17 +65,87 @@ WITH events AS (
          ELSE COALESCE('request:' || NULLIF(BTRIM(o.request_id), ''), 'error:' || o.id)
     END AS request_key,
     COALESCE(NULLIF(BTRIM(o.requested_model), ''), NULLIF(BTRIM(o.model), '')) AS model_name,
-    COALESCE(NULLIF(BTRIM(to_jsonb(o)->>'upstream_model'), ''),
-             NULLIF(BTRIM(to_jsonb(o)->>'upstream_response_model'), '')) AS upstream_model,
-    NULLIF(BTRIM(to_jsonb(o)->>'model_mapping_chain'), '') AS mapping_chain
+    NULLIF(BTRIM(o.upstream_model), '') AS upstream_model,
+    NULL::text AS mapping_chain,
+    NULL::bigint AS first_token_ms, 0::bigint AS input_tokens, 0::bigint AS output_tokens,
+    0::bigint AS cache_tokens,
+    NULL::bigint AS duration_ms, false AS stream
   FROM ops_error_logs AS o
   WHERE o.created_at >= NOW() - make_interval(hours => :'hours'::integer)
     AND o.created_at < NOW()
     AND (COALESCE(o.status_code, 0) >= 400 OR o.error_type = 'cyber_policy')
     AND NOT COALESCE(o.is_count_tokens, false)
+), recent_events AS (
+  SELECT u.id, u.api_key_id, u.account_id, u.created_at, false AS failed,
+    CASE WHEN BTRIM(u.request_id) LIKE 'local:%' THEN 'request:' || SUBSTRING(BTRIM(u.request_id) FROM 7)
+         ELSE COALESCE('request:' || NULLIF(BTRIM(u.request_id), ''), 'usage:' || u.id)
+    END AS request_key,
+    COALESCE(NULLIF(BTRIM(u.requested_model), ''), NULLIF(BTRIM(u.model), '')) AS model_name,
+    u.first_token_ms, u.output_tokens, u.duration_ms, u.stream
+  FROM (
+    SELECT id, api_key_id, account_id, created_at, request_id, requested_model, model,
+      first_token_ms, output_tokens, duration_ms, stream
+    FROM usage_logs
+    WHERE created_at < NOW()
+    ORDER BY created_at DESC, id DESC
+    LIMIT 5000
+  ) AS u
+  UNION ALL
+  SELECT o.id, o.api_key_id, o.account_id, o.created_at, true AS failed,
+    CASE WHEN o.request_type = 3 THEN 'ws-error:' || o.id
+         WHEN NULLIF(BTRIM(o.client_request_id), '') IS NOT NULL THEN 'request:client:' || BTRIM(o.client_request_id)
+         ELSE COALESCE('request:' || NULLIF(BTRIM(o.request_id), ''), 'error:' || o.id)
+    END AS request_key,
+    COALESCE(NULLIF(BTRIM(o.requested_model), ''), NULLIF(BTRIM(o.model), '')) AS model_name,
+    NULL::bigint AS first_token_ms, NULL::bigint AS output_tokens,
+    NULL::bigint AS duration_ms, false AS stream
+  FROM (
+    SELECT id, api_key_id, account_id, created_at, request_id, client_request_id,
+      requested_model, model, request_type, status_code, error_type, is_count_tokens
+    FROM ops_error_logs
+    WHERE created_at < NOW()
+      AND (COALESCE(status_code, 0) >= 400 OR error_type = 'cyber_policy')
+      AND NOT COALESCE(is_count_tokens, false)
+    ORDER BY created_at DESC, id DESC
+    LIMIT 5000
+  ) AS o
+), recent_requests AS (
+  SELECT DISTINCT ON (api_key_id, request_key, model_name)
+    id, account_id, model_name, failed, created_at,
+    first_token_ms, output_tokens, duration_ms, stream
+  FROM recent_events
+  WHERE model_name IS NOT NULL
+  ORDER BY api_key_id, request_key, model_name, failed DESC, created_at DESC, id DESC
+), recent_ranked AS (
+  SELECT r.*,
+    ROW_NUMBER() OVER (PARTITION BY model_name ORDER BY created_at DESC, id DESC) AS model_rank,
+    ROW_NUMBER() OVER (PARTITION BY model_name, account_id ORDER BY created_at DESC, id DESC) AS channel_rank
+  FROM recent_requests r
+  WHERE NOT failed
+), model_recent AS (
+  SELECT model_name,
+    AVG(first_token_ms::double precision) FILTER (WHERE first_token_ms > 0) AS recent_avg_first_response_time,
+    AVG(output_tokens * 1000.0 / CASE
+      WHEN stream AND first_token_ms > 0 AND first_token_ms < duration_ms THEN duration_ms - first_token_ms
+      ELSE duration_ms
+    END) FILTER (WHERE output_tokens > 0 AND duration_ms > 0) AS recent_avg_output_token_speed
+  FROM recent_ranked
+  WHERE model_rank <= 10
+  GROUP BY model_name
+), channel_recent AS (
+  SELECT model_name, account_id,
+    AVG(first_token_ms::double precision) FILTER (WHERE first_token_ms > 0) AS recent_avg_first_response_time,
+    AVG(output_tokens * 1000.0 / CASE
+      WHEN stream AND first_token_ms > 0 AND first_token_ms < duration_ms THEN duration_ms - first_token_ms
+      ELSE duration_ms
+    END) FILTER (WHERE output_tokens > 0 AND duration_ms > 0) AS recent_avg_output_token_speed
+  FROM recent_ranked
+  WHERE channel_rank <= 10
+  GROUP BY model_name, account_id
 ), requests AS (
   SELECT DISTINCT ON (api_key_id, request_key, model_name)
-    account_id, model_name, upstream_model, mapping_chain, failed, created_at
+    account_id, model_name, upstream_model, mapping_chain, failed, created_at,
+    input_tokens, output_tokens, cache_tokens
   FROM events
   WHERE model_name IS NOT NULL
   ORDER BY api_key_id, request_key, model_name, failed DESC, created_at DESC, id DESC
@@ -73,6 +158,9 @@ WITH events AS (
     COUNT(*)::bigint AS request_count,
     COUNT(*) FILTER (WHERE NOT failed)::bigint AS success_count,
     COUNT(*) FILTER (WHERE failed)::bigint AS error_count,
+    COALESCE(SUM(input_tokens) FILTER (WHERE NOT failed), 0)::bigint AS input_tokens,
+    COALESCE(SUM(output_tokens) FILTER (WHERE NOT failed), 0)::bigint AS output_tokens,
+    COALESCE(SUM(cache_tokens) FILTER (WHERE NOT failed), 0)::bigint AS cache_tokens,
     MAX(created_at) AS last_request_at
   FROM bucketed
   GROUP BY account_id, model_name, upstream_model, mapping_chain, bucket_epoch
@@ -94,15 +182,23 @@ WITH events AS (
       WHEN a.temp_unschedulable_until > NOW() THEN '临时禁用'
       WHEN NOT COALESCE(a.schedulable, false) THEN '不可调度'
       ELSE '正常'
-    END AS account_status
+    END AS account_status,
+    COALESCE(mr.recent_avg_first_response_time, 0) AS model_recent_avg_first_response_time,
+    COALESCE(mr.recent_avg_output_token_speed, 0) AS model_recent_avg_output_token_speed,
+    COALESCE(cr.recent_avg_first_response_time, 0) AS channel_recent_avg_first_response_time,
+    COALESCE(cr.recent_avg_output_token_speed, 0) AS channel_recent_avg_output_token_speed
   FROM grouped g
   LEFT JOIN accounts a ON a.id = g.account_id AND a.deleted_at IS NULL
+  LEFT JOIN model_recent mr ON mr.model_name = g.model_name
+  LEFT JOIN channel_recent cr ON cr.model_name = g.model_name AND cr.account_id IS NOT DISTINCT FROM g.account_id
 )
 SELECT row_to_json(result)::text
 FROM (
   SELECT model_name, account_id, account_name, platform, account_status,
     upstream_model, mapping_chain,
-    bucket_epoch, request_count, success_count, error_count,
+    model_recent_avg_first_response_time, model_recent_avg_output_token_speed,
+    channel_recent_avg_first_response_time, channel_recent_avg_output_token_speed,
+    bucket_epoch, request_count, success_count, error_count, input_tokens, output_tokens, cache_tokens,
     EXTRACT(EPOCH FROM last_request_at)::bigint AS last_request_epoch
   FROM enriched
 ) result
@@ -113,10 +209,17 @@ COMMIT;
 
 def send_json(handler: BaseHTTPRequestHandler, status: int, value: dict) -> None:
     payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    compressed = "gzip" in handler.headers.get("Accept-Encoding", "").lower() and len(payload) >= 512
+    if compressed:
+        payload = gzip.compress(payload, compresslevel=5)
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(payload)))
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Vary", "Accept-Encoding")
+    handler.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+    if compressed:
+        handler.send_header("Content-Encoding", "gzip")
     handler.end_headers()
     handler.wfile.write(payload)
 
@@ -124,6 +227,10 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, value: dict) -> None
 def frame_ancestors(query: str) -> str:
     """Allow the parent origin supplied by Sub2API's embedded-page wrapper."""
     origins = {"'self'", FRAME_ORIGIN}
+    origins.update(
+        source for source in FRAME_ANCESTORS
+        if re.fullmatch(r"https?://(?:\*\.)?[A-Za-z0-9.-]+(?::[0-9]{1,5})?", source)
+    )
     params = parse_qs(query)
     for key in ("src_host", "src_url"):
         raw = params.get(key, [""])[0].strip()
@@ -269,10 +376,18 @@ def build_status(rows: list[dict], hours: int) -> dict:
         model_name = row["model_name"]
         model = models.setdefault(model_name, {
             "model_name": model_name,
+            "group": "default",
+            "group_name": "default",
             "display_name": model_name,
             "total_requests": 0,
             "success_count": 0,
             "error_count": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_tokens": 0,
+            "total_tokens": 0,
+            "recent_avg_first_response_time": float(row.get("model_recent_avg_first_response_time") or 0),
+            "recent_avg_output_token_speed": float(row.get("model_recent_avg_output_token_speed") or 0),
             "channels": {},
             "mappings": {},
             "timeline_slots": {},
@@ -283,11 +398,21 @@ def build_status(rows: list[dict], hours: int) -> dict:
         channel = model["channels"].setdefault(channel_key, {
             "channel_id": account_id,
             "channel_name": row["account_name"],
+            "model_name": model_name,
+            "group": "default",
+            "group_name": "default",
+            "display_name": model_name,
             "platform": row["platform"],
             "account_status": row["account_status"],
             "total_requests": 0,
             "success_count": 0,
             "error_count": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_tokens": 0,
+            "total_tokens": 0,
+            "recent_avg_first_response_time": float(row.get("channel_recent_avg_first_response_time") or 0),
+            "recent_avg_output_token_speed": float(row.get("channel_recent_avg_output_token_speed") or 0),
             "mappings": {},
             "timeline_slots": {},
             "last_request_epoch": 0,
@@ -302,6 +427,16 @@ def build_status(rows: list[dict], hours: int) -> dict:
         channel["total_requests"] += counts[0]
         channel["success_count"] += counts[1]
         channel["error_count"] += counts[2]
+        output_tokens = int(row.get("output_tokens") or 0)
+        cache_tokens = int(row.get("cache_tokens") or 0)
+        # Sub2API stores cache usage separately from uncached input. Normalize
+        # input to the full prompt count so totals match NewAPI's convention.
+        input_tokens = int(row.get("input_tokens") or 0) + cache_tokens
+        for target in (model, channel):
+            target["input_tokens"] += input_tokens
+            target["output_tokens"] += output_tokens
+            target["cache_tokens"] += cache_tokens
+            target["total_tokens"] += input_tokens + output_tokens
         bucket = int(row["bucket_epoch"])
         add_counts(model_mapping, counts, bucket)
         add_counts(channel_mapping, counts, bucket)
@@ -317,6 +452,11 @@ def build_status(rows: list[dict], hours: int) -> dict:
     for model in models.values():
         model["success_rate"] = percentage(model["success_count"], model["total_requests"])
         model["current_status"] = status_for(model["success_rate"], model["total_requests"])
+        model["error_rate"] = percentage(model["error_count"], model["total_requests"])
+        model["requests"] = model["success_count"]
+        model["status"] = {"green": "healthy", "yellow": "degraded", "red": "outage"}[model["current_status"]]
+        model["generated_at"] = now_epoch
+        model["time_window"] = {1: "1h", 6: "6h", 24: "24h", 168: "7d", 720: "30d"}[hours]
         model["channel_count"] = len(model["channels"])
         model["last_request_at"] = model.pop("last_request_epoch")
         model["slot_data"] = series_for(model.pop("timeline_slots"), now_epoch, slot_seconds, slot_count)
@@ -329,6 +469,11 @@ def build_status(rows: list[dict], hours: int) -> dict:
         for channel in model.pop("channels").values():
             channel["success_rate"] = percentage(channel["success_count"], channel["total_requests"])
             channel["current_status"] = status_for(channel["success_rate"], channel["total_requests"])
+            channel["error_rate"] = percentage(channel["error_count"], channel["total_requests"])
+            channel["requests"] = channel["success_count"]
+            channel["status"] = {"green": "healthy", "yellow": "degraded", "red": "outage"}[channel["current_status"]]
+            channel["generated_at"] = now_epoch
+            channel["time_window"] = {1: "1h", 6: "6h", 24: "24h", 168: "7d", 720: "30d"}[hours]
             channel["last_request_at"] = channel.pop("last_request_epoch")
             channel["slot_data"] = series_for(channel.pop("timeline_slots"), now_epoch, slot_seconds, slot_count)
             mappings = []
@@ -348,6 +493,37 @@ def build_status(rows: list[dict], hours: int) -> dict:
     }
 
 
+def compatible_config() -> dict:
+    return {
+        "site_title": "Sub2API 模型状态",
+        "theme": "light",
+        "refresh_interval": 1800,
+        "refresh_interval_minutes": 30,
+        "slot_minutes": 30,
+        "green_threshold": 95,
+        "yellow_threshold": 80,
+        "sort_mode": "name",
+        "selected_models": [],
+        "time_window_minutes": 1440,
+        "time_windows": [
+            {"label": "1h", "value": "1h", "minutes": 60},
+            {"label": "6h", "value": "6h", "minutes": 360},
+            {"label": "24h", "value": "24h", "minutes": 1440},
+            {"label": "7天", "value": "7d", "minutes": 10080},
+            {"label": "30天", "value": "30d", "minutes": 43200},
+        ],
+        "default_window": "24h",
+        "current_window": "24h",
+        "public_embed_enabled": True,
+        "public_url_path": "/model-status",
+        "server_address": "",
+        "model_status_request_count_hide_threshold": 0,
+        "public": False,
+        "injected": True,
+        "inject_source": "sub2api-model-status",
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Sub2APIModelStatus/1.0"
 
@@ -358,13 +534,26 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/api/enhancements/model-status/embed/config":
+            if not self.authorize(futu_compatible=True):
+                return
+            send_json(self, 200, {"success": True, "message": "", "data": compatible_config()})
+            return
+        if path == "/api/enhancements/model-status/embed/status/all":
+            if not self.authorize(futu_compatible=True):
+                return
+            self.get_status(parsed.query, futu_compatible=True)
+            return
         if path == "/api/enhancements/sub2api-model-status/status":
             self.get_status(parsed.query)
             return
-        if path == STATUS_PATH_PREFIX:
+        if path in {STATUS_PATH_PREFIX, LEGACY_STATUS_PATH_PREFIX}:
             path = "/"
-        elif path.startswith(STATUS_PATH_PREFIX + "/"):
-            path = path[len(STATUS_PATH_PREFIX):] or "/"
+        else:
+            for prefix in {STATUS_PATH_PREFIX, LEGACY_STATUS_PATH_PREFIX}:
+                if path.startswith(prefix + "/"):
+                    path = path[len(prefix):] or "/"
+                    break
         asset = "index.html" if path in {"/", "/index.html"} else path.lstrip("/")
         if asset not in {"index.html", "app.js", "styles.css"}:
             send_json(self, 404, {"message": "not found"})
@@ -381,41 +570,102 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors " + frame_ancestors(parsed.query))
         self.end_headers()
         self.wfile.write(payload)
 
-    def get_status(self, query: str) -> None:
+    def authorize(self, futu_compatible: bool = False) -> bool:
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         if not token or len(token) > 8192 or not is_admin(token):
-            send_json(self, 401, {"message": "administrator authentication required"})
+            payload = {"success": False, "message": "administrator authentication required"} if futu_compatible else {"message": "administrator authentication required"}
+            send_json(self, 401, payload)
+            return False
+        return True
+
+    def get_status(self, query: str, futu_compatible: bool = False) -> None:
+        if not futu_compatible and not self.authorize():
             return
         params = parse_qs(query)
         raw_hours = params.get("hours", ["24"])[0]
         try:
             hours = int(raw_hours)
         except ValueError:
-            send_json(self, 400, {"message": "invalid time window"})
+            payload = {"success": False, "message": "invalid time window"} if futu_compatible else {"message": "invalid time window"}
+            send_json(self, 400, payload)
             return
         if hours not in HOURS_OPTIONS:
-            send_json(self, 400, {"message": "invalid time window"})
+            payload = {"success": False, "message": "invalid time window"} if futu_compatible else {"message": "invalid time window"}
+            send_json(self, 400, payload)
             return
         slot_seconds = max(300, ((hours * 3600 + 47) // 48 + 59) // 60 * 60)
+
+        def refresh() -> None:
+            try:
+                value = build_status(load_rows(hours, slot_seconds), hours)
+            except Exception:
+                with CACHE_READY:
+                    CACHE_BUILDING.discard(hours)
+                    CACHE_READY.notify_all()
+                raise
+            with CACHE_READY:
+                CACHE[hours] = (time.monotonic() + CACHE_TTL_SECONDS, value)
+                CACHE_BUILDING.discard(hours)
+                CACHE_READY.notify_all()
+
+        value = None
         try:
-            with CACHE_LOCK:
-                cached = CACHE.get(hours)
-                if cached and cached[0] > time.monotonic():
-                    value = cached[1]
-                else:
-                    value = build_status(load_rows(hours, slot_seconds), hours)
-                    CACHE[hours] = (time.monotonic() + 30, value)
+            with CACHE_READY:
+                while True:
+                    cached = CACHE.get(hours)
+                    if cached and cached[0] > time.monotonic():
+                        value = cached[1]
+                        break
+                    # Return the last snapshot while a single background request refreshes it.
+                    if cached:
+                        value = cached[1]
+                        if hours not in CACHE_BUILDING:
+                            CACHE_BUILDING.add(hours)
+                            threading.Thread(target=refresh, name=f"sub2api-status-{hours}h", daemon=True).start()
+                        break
+                    if hours not in CACHE_BUILDING:
+                        CACHE_BUILDING.add(hours)
+                        break
+                    CACHE_READY.wait(timeout=0.5)
+            if value is None:
+                refresh()
+                with CACHE_READY:
+                    value = CACHE[hours][1]
         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             print(f"model status query failed: {exc}", flush=True)
-            send_json(self, 502, {"message": "model status data is temporarily unavailable"})
+            payload = {"success": False, "message": "model status data is temporarily unavailable"} if futu_compatible else {"message": "model status data is temporarily unavailable"}
+            send_json(self, 502, payload)
             return
-        send_json(self, 200, {"data": value})
+        payload = {"success": True, "message": "", "data": value["models"]} if futu_compatible else {"data": value}
+        send_json(self, 200, payload)
+
+
+def warm_default_cache() -> None:
+    hours = 24
+    with CACHE_READY:
+        if hours in CACHE or hours in CACHE_BUILDING:
+            return
+        CACHE_BUILDING.add(hours)
+    slot_seconds = max(300, ((hours * 3600 + 47) // 48 + 59) // 60 * 60)
+    try:
+        value = build_status(load_rows(hours, slot_seconds), hours)
+    except Exception as exc:  # noqa: BLE001
+        print(f"model status cache warm failed: {type(exc).__name__}", flush=True)
+    else:
+        with CACHE_READY:
+            CACHE[hours] = (time.monotonic() + CACHE_TTL_SECONDS, value)
+    finally:
+        with CACHE_READY:
+            CACHE_BUILDING.discard(hours)
+            CACHE_READY.notify_all()
 
 
 if __name__ == "__main__":
+    threading.Thread(target=warm_default_cache, name="sub2api-status-warmup", daemon=True).start()
     ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler).serve_forever()

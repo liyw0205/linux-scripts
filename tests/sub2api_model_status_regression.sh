@@ -78,6 +78,11 @@ CREATE TABLE usage_logs (
   id bigserial PRIMARY KEY, api_key_id bigint, account_id bigint,
   request_id text, requested_model text, model text,
   upstream_model text, upstream_response_model text, model_mapping_chain text,
+  first_token_ms bigint, input_tokens bigint, output_tokens bigint,
+  cache_read_tokens bigint, cache_creation_tokens bigint,
+  cache_creation_5m_tokens bigint, cache_creation_1h_tokens bigint,
+  cache_creation_30m_tokens bigint, cache_creation_12h_tokens bigint,
+  duration_ms bigint, stream boolean DEFAULT false,
   created_at timestamptz DEFAULT NOW() - INTERVAL '1 minute'
 );
 CREATE TABLE ops_error_logs (
@@ -181,7 +186,7 @@ menu register >/dev/null
 assert_sql "SELECT jsonb_array_length(value::jsonb)=3 FROM settings WHERE key='custom_menu_items'"
 assert_sql "SELECT value::jsonb->0->>'id'='keep' AND value::jsonb->1->>'label'='No ID' AND value::jsonb->2->>'visibility'='admin' FROM settings WHERE key='custom_menu_items'"
 assert_sql "SELECT (value::jsonb->>'existed')::boolean AND jsonb_array_length((value::jsonb->>'value')::jsonb)=2 FROM settings WHERE key='sub2api_model_status_menu_backup'"
-assert_sql "SELECT value::jsonb->2->>'url'='https://sub.example.test:8443/sub2api-model-status' AND NOT (value::jsonb->2 ? 'page_slug') FROM settings WHERE key='custom_menu_items'"
+assert_sql "SELECT value::jsonb->2->>'url'='https://sub.example.test:8443/model-status' AND NOT (value::jsonb->2 ? 'page_slug') FROM settings WHERE key='custom_menu_items'"
 menu register >/dev/null
 assert_sql "SELECT jsonb_array_length(value::jsonb)=3 FROM settings WHERE key='custom_menu_items'"
 menu remove >/dev/null

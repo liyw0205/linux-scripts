@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Sub2API 模型状态</title>
-  <link rel="stylesheet" href="/sub2api-model-status/styles.css">
-  <script src="/sub2api-model-status/app.js" defer></script>
+  <link rel="stylesheet" href="/model-status/styles.css">
+  <script src="/model-status/app.js" defer></script>
 </head>
 <body>
   <main class="ms-root" id="ms-root">
@@ -42,6 +42,8 @@
     <section class="ms-stats" aria-label="模型状态汇总">
       <div class="ms-stat"><span>模型数量</span><strong id="ms-model-count">-</strong></div>
       <div class="ms-stat"><span>总请求</span><strong id="ms-request-count">-</strong></div>
+      <div class="ms-stat"><span>总 Token</span><strong id="ms-total-tokens">-</strong></div>
+      <div class="ms-stat"><span>筛选 Token</span><strong id="ms-filtered-tokens">-</strong></div>
       <div class="ms-stat"><span>平均成功率</span><strong id="ms-success-rate">-</strong></div>
       <div class="ms-stat"><span>异常模型</span><strong id="ms-unhealthy-count">-</strong><small id="ms-healthy-count">正常 0</small></div>
     </section>

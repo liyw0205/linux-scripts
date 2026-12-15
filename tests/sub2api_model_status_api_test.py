@@ -102,18 +102,21 @@ class ApiTests(unittest.TestCase):
                 "platform": "openai", "account_status": "正常", "upstream_model": "gpt-6.1-sol",
                 "mapping_chain": "gpt-5.6-sol→gpt-6.1-sol", "bucket_epoch": 100,
                 "request_count": 2, "success_count": 2, "error_count": 0, "last_request_epoch": 120,
+                "input_tokens": 1200, "output_tokens": 300,
             },
             {
                 "model_name": "gpt-5.6-sol", "account_id": 1, "account_name": "mapped (#1)",
                 "platform": "openai", "account_status": "正常", "upstream_model": "gpt-5.6-sol",
                 "mapping_chain": None, "bucket_epoch": 200,
                 "request_count": 1, "success_count": 0, "error_count": 1, "last_request_epoch": 220,
+                "input_tokens": 0, "output_tokens": 0,
             },
         ]
         payload = status.build_status(rows, 1)
         self.assertEqual([model["model_name"] for model in payload["models"]], ["gpt-5.6-sol"])
         model = payload["models"][0]
         self.assertEqual((model["total_requests"], model["success_count"], model["error_count"]), (3, 2, 1))
+        self.assertEqual((model["input_tokens"], model["output_tokens"], model["total_tokens"]), (1200, 300, 1500))
         mappings = {mapping["mapping_label"]: mapping for mapping in model["mappings"]}
         self.assertEqual(mappings["gpt-5.6-sol→gpt-6.1-sol"]["total_requests"], 2)
         self.assertEqual(mappings["直连"]["error_count"], 1)
@@ -124,13 +127,14 @@ class NginxTests(unittest.TestCase):
     def test_routes_are_idempotent_and_reversible(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "nginx.conf"
-            original = "server {\n    listen 3000;\n    location / {\n        proxy_pass http://new-api:3000;\n    }\n}\n"
+            original = "server {\n    listen 3000;\n    server_name _;\n    location / {\n        proxy_pass http://new-api:3000;\n    }\n}\n"
             config.write_text(original)
             nginx.update(config, "install", "172.19.0.1", 8162)
             first = config.read_text()
             nginx.update(config, "install", "172.19.0.1", 8162)
             self.assertEqual(config.read_text(), first)
             self.assertIn("access_log off;", first)
+            self.assertIn(nginx.MANAGED_DEFAULT_LISTEN, first)
             nginx.update(config, "remove")
             self.assertEqual(config.read_text(), original)
 
