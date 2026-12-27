@@ -248,9 +248,7 @@ def _endpoint_url(base_url: str, api_type: str, model: str, gemini_key: str = ""
         for marker in ("/v1beta", "/v1"):
             if root.endswith(marker):
                 root = root[: -len(marker)]
-        sep = "&" if "?" in root else "?"
-        key_qs = f"key={gemini_key}&" if gemini_key else ""
-        return f"{root}/v1beta/models/{model}:streamGenerateContent?{key_qs}alt=sse"
+        return f"{root}/v1beta/models/{model}:streamGenerateContent?alt=sse"
     else:
         raise UpstreamFailure(f"未知测试接口: {api_type}")
     if base.endswith(last):
@@ -329,7 +327,7 @@ def _apply_auth_headers(api_type: str, account: dict[str, Any], creds: dict[str,
         headers["x-api-key"] = token
         headers["Authorization"] = f"Bearer {token}"
     elif api_type == "gemini":
-        headers.pop("x-goog-api-key", None)
+        headers["x-goog-api-key"] = token
         return token
     else:
         headers["Authorization"] = f"Bearer {token}"
@@ -426,8 +424,8 @@ def _extract_nonstream(api_type: str, data: Any) -> tuple[str, str, bool, dict[s
     return "".join(texts), "".join(thoughts), tool_called, usage
 
 
-def _handle_stream_event(api_type: str, event: dict[str, Any], out: list[str], reasoning: list[str]) -> tuple[bool, dict[str, int] | None]:
-    """Process one SSE JSON event; return (done, usage_or_none)."""
+def _handle_stream_event(api_type: str, event: dict[str, Any], out: list[str], reasoning: list[str]) -> tuple[bool, dict[str, int] | None, bool]:
+    """Process one SSE JSON event; return (done, usage_delta_or_none, tool_called)."""
     tool_called = False
     usage: dict[str, int] | None = None
 
@@ -461,9 +459,11 @@ def _handle_stream_event(api_type: str, event: dict[str, Any], out: list[str], r
                 msg = choice["message"]
                 if isinstance(msg.get("content"), str) and msg["content"]:
                     out.append(msg["content"])
+                if msg.get("tool_calls"):
+                    tool_called = True
     elif api_type == "responses":
         etype = str(event.get("type") or "")
-        if etype in ("response.output_text.delta",) and isinstance(event.get("delta"), str):
+        if etype == "response.output_text.delta" and isinstance(event.get("delta"), str):
             out.append(event["delta"])
         elif etype in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta") and isinstance(event.get("delta"), str):
             reasoning.append(event["delta"])
@@ -473,8 +473,7 @@ def _handle_stream_event(api_type: str, event: dict[str, Any], out: list[str], r
             u = event["response"].get("usage")
             usage = u_usage(u) if isinstance(u, dict) else None
         elif etype == "response.output_item.done" and isinstance(event.get("item"), dict):
-            item = event["item"]
-            if item.get("type") == "function_call":
+            if event["item"].get("type") == "function_call":
                 tool_called = True
     elif api_type == "messages":
         etype = str(event.get("type") or "")
@@ -484,18 +483,25 @@ def _handle_stream_event(api_type: str, event: dict[str, Any], out: list[str], r
                 out.append(delta["text"])
             elif delta.get("type") in ("thinking_delta", "thinking") and isinstance(delta.get("thinking"), str):
                 reasoning.append(delta["thinking"])
+            elif delta.get("type") == "input_json_delta":
+                tool_called = True
         elif etype == "content_block_start":
             block = event.get("content_block") or {}
             if block.get("type") == "tool_use":
                 tool_called = True
-            elif block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"]:
-                # Only partial initial text when blocks repeat; usually empty string.
-                pass
+        elif etype == "message_start" and isinstance(event.get("message"), dict):
+            u = event["message"].get("usage")
+            if isinstance(u, dict):
+                usage = {"input_tokens": int(u.get("input_tokens") or 0), "output_tokens": int(u.get("output_tokens") or 0)}
         elif etype == "message_delta" and isinstance(event.get("usage"), dict):
             u = event["usage"]
-            usage = {"input_tokens": 0, "output_tokens": int(u.get("output_tokens") or 0)}
+            usage = {}
+            if u.get("input_tokens") is not None:
+                usage["input_tokens"] = int(u.get("input_tokens") or 0)
+            if u.get("output_tokens") is not None:
+                usage["output_tokens"] = int(u.get("output_tokens") or 0)
         elif etype == "message_stop":
-            return True, usage
+            return True, usage, tool_called
         elif etype == "error":
             err = event.get("error") or {}
             raise UpstreamFailure(f"上游流式错误: {err.get('message') or json.dumps(err, ensure_ascii=False)[:400]}", 502)
@@ -510,15 +516,13 @@ def _handle_stream_event(api_type: str, event: dict[str, Any], out: list[str], r
                     tool_called = True
         um = event.get("usageMetadata")
         if isinstance(um, dict):
-            usage = {
-                "input_tokens": int(um.get("promptTokenCount") or 0),
-                "output_tokens": int(um.get("candidatesTokenCount") or 0),
-            }
+            usage = {}
+            if um.get("promptTokenCount") is not None:
+                usage["input_tokens"] = int(um.get("promptTokenCount") or 0)
+            if um.get("candidatesTokenCount") is not None:
+                usage["output_tokens"] = int(um.get("candidatesTokenCount") or 0)
 
-    if tool_called:
-        # Tag via sentinel attribute on list subclass not possible; encode via reasoning marker avoided.
-        pass
-    return False, usage if usage is not None else ({"_tool_called": 1} if tool_called else None)
+    return False, usage, tool_called
 
 
 def _try_order_error(attempt_api: str, http_status: int | None, message: str, multi: bool) -> bool:
@@ -619,63 +623,154 @@ def run_upstream_test(
                 raise UpstreamFailure(f"HTTP {status}: {msg or '上游请求失败'}", status)
 
             ctype = (h_resp.resp.getheader("Content-Type") or "").lower()
-            buffer = b""
+            sse_mode = "text/event-stream" in ctype
+            byte_buf = bytearray()
+            data_lines: list[str] = []
             json_chunks: list[bytes] = []
             json_bytes = 0
-            sse_mode = "text/event-stream" in ctype
+            stream_stop = False
+            last_byte_at = time.monotonic()
 
-            while True:
-                if cancel_event.is_set():
-                    raise TestCancelled()
-                now = time.monotonic()
-                if now - attempt_start > timeout_seconds:
-                    raise UpstreamFailure(f"测试总耗时超过 {timeout_seconds} 秒上限", 200)
-                line = h_resp.resp.readline()
-                if not line:
-                    break
-                if not sse_mode:
-                    json_chunks.append(line)
-                    json_bytes += len(line)
-                    if json_bytes > 32 * 1024 * 1024:
-                        raise UpstreamFailure("上游返回非流式响应过大", 200)
-                    continue
-                stripped = line.strip()
-                if not stripped or stripped.startswith(b":"):
-                    continue
-                if stripped.startswith(b"data:"):
-                    data_part = stripped[5:].strip()
-                elif stripped.startswith(b"{"):
-                    data_part = stripped
-                else:
-                    continue
-                if data_part == b"[DONE]":
-                    break
+            def merge_usage(uinfo: dict[str, int] | None) -> None:
+                if not uinfo:
+                    return
+                for k, v in uinfo.items():
+                    # Never overwrite a known non-zero input count with a 0 placeholder.
+                    if v or not usage.get(k):
+                        usage[k] = int(v)
+
+            def process_payload_text(ds: str) -> tuple[bool, bool]:
+                nonlocal ttft_ms, last_flush, tool_called
+                ds = ds.strip()
+                if not ds:
+                    return False, False
+                if ds == "[DONE]":
+                    return True, False
                 try:
-                    event = json.loads(data_part.decode("utf-8", "replace"))
+                    event = json.loads(ds)
                 except ValueError:
-                    continue
+                    return False, False
                 if isinstance(event, dict) and event.get("error"):
                     err = event.get("error")
                     msg = err.get("message") if isinstance(err, dict) else str(err)
                     raise UpstreamFailure(f"上游返回错误: {msg or json.dumps(err, ensure_ascii=False)[:500]}", 200)
-                done, uinfo = _handle_stream_event(attempt_type, event if isinstance(event, dict) else {}, out, reasoning)
-                if uinfo:
-                    if uinfo.get("_tool_called"):
-                        tool_called = True
-                    else:
-                        usage.update({k: v for k, v in uinfo.items() if v})
+                done_ev, uinfo, tc = _handle_stream_event(attempt_type, event if isinstance(event, dict) else {}, out, reasoning)
+                merge_usage(uinfo)
+                tool_called = tool_called or tc
                 text_now = "".join(out)
                 if text_now and ttft_ms is None:
                     ttft_ms = int((time.monotonic() - attempt_start) * 1000)
-                if now - last_flush >= 0.6 or done:
-                    last_flush = now
+                now_m = time.monotonic()
+                if now_m - last_flush >= 0.6 or done_ev:
+                    last_flush = now_m
                     on_progress(text_now, "".join(reasoning), {
                         "ttft_ms": ttft_ms,
                         "resolved_api_type": attempt_type,
                         "tool_called": tool_called,
                     })
-                if done:
+                return False, done_ev
+
+            def flush_data_lines() -> tuple[bool, bool]:
+                nonlocal data_lines
+                if not data_lines:
+                    return False, False
+                joined = "\n".join(data_lines)
+                data_lines = []
+                return process_payload_text(joined)
+
+            def handle_line_bytes(raw_line: bytes) -> tuple[bool, bool]:
+                stripped = raw_line.strip()
+                if not stripped:
+                    return flush_data_lines()
+                if stripped.startswith(b":"):
+                    return False, False
+                if stripped.startswith(b"data:"):
+                    if data_lines:
+                        existing = "\n".join(data_lines).strip()
+                        prev_stop = False
+                        if existing == "[DONE]":
+                            prev_stop, _ = flush_data_lines()
+                        else:
+                            try:
+                                json.loads(existing)
+                                _, _ = flush_data_lines()
+                            except ValueError:
+                                # Incomplete JSON: part of a legitimate multi-line data event.
+                                pass
+                        if prev_stop:
+                            return True, False
+                    val = raw_line.split(b"data:", 1)[1].decode("utf-8", "replace")
+                    if val.startswith(" "):
+                        val = val[1:]
+                    data_lines.append(val.rstrip("\r\n"))
+                    return False, False
+                if stripped.startswith(b"{"):
+                    stop1, done1 = flush_data_lines()
+                    if stop1 or done1:
+                        return True, done1
+                    return process_payload_text(stripped.decode("utf-8", "replace"))
+                return False, False
+
+            while True:
+                if cancel_event.is_set():
+                    raise TestCancelled()
+                now = time.monotonic()
+                remaining_total = timeout_seconds - (now - attempt_start)
+                remaining_idle = idle_timeout_seconds - (now - last_byte_at)
+                if remaining_total <= 0:
+                    raise UpstreamFailure(f"测试总耗时超过 {timeout_seconds} 秒上限", 200)
+                if remaining_idle <= 0:
+                    raise UpstreamFailure(f"上游流式响应超过 {idle_timeout_seconds} 秒无新数据（空闲超时）", 200)
+                # Cap socket blocking so cancellation and deadlines are checked regularly.
+                try:
+                    if h_resp.conn.sock is not None:
+                        h_resp.conn.sock.settimeout(max(0.5, min(15.0, remaining_total, remaining_idle)))
+                except Exception:
+                    pass
+                try:
+                    chunk = h_resp.resp.read1(65536)
+                except (TimeoutError, socket.timeout):
+                    continue
+                if not chunk:
                     break
+                last_byte_at = time.monotonic()
+                if not sse_mode:
+                    # Sniff SSE if upstream mislabeled content-type as plain/octet-stream/json.
+                    byte_buf.extend(chunk)
+                    # Sniff SSE if upstream mislabeled content-type as plain/octet-stream/json.
+                    if bytes(byte_buf).lstrip().startswith((b"data:", b"event:")):
+                        sse_mode = True
+                    else:
+                        json_chunks.append(bytes(byte_buf))
+                        byte_buf.clear()
+                        json_bytes += len(json_chunks[-1])
+                        if json_bytes > 32 * 1024 * 1024:
+                            raise UpstreamFailure("上游返回非流式响应过大", 200)
+                        continue
+
+                byte_buf.extend(chunk)
+                # Extract complete lines; handle LF and CRLF boundaries safely.
+                while True:
+                    nl = byte_buf.find(b"\n")
+                    if nl < 0:
+                        # Avoid unbounded memory on a single malicious line without newline.
+                        if len(byte_buf) > 4 * 1024 * 1024:
+                            raise UpstreamFailure("上游单行响应过大", 200)
+                        break
+                    raw_line = bytes(byte_buf[:nl])
+                    del byte_buf[:nl + 1]
+                    stop_s, done_s = handle_line_bytes(raw_line)
+                    if stop_s or done_s:
+                        stream_stop = True
+                        break
+                if stream_stop:
+                    break
+
+            if sse_mode and not stream_stop:
+                if byte_buf:
+                    handle_line_bytes(bytes(byte_buf))
+                    byte_buf.clear()
+                flush_data_lines()
 
             full_text = "".join(out)
             full_reasoning = "".join(reasoning)
@@ -691,7 +786,10 @@ def run_upstream_test(
                             if s.startswith("data:") and s[5:].strip() != "[DONE]":
                                 try:
                                     ev = json.loads(s[5:].strip())
-                                    _handle_stream_event(attempt_type, ev, out, reasoning)
+                                    _, u_ev, tc_ev = _handle_stream_event(attempt_type, ev, out, reasoning)
+                                    if u_ev:
+                                        merge_usage(u_ev)
+                                    tool_called = tool_called or tc_ev
                                 except ValueError:
                                     pass
                         full_text = "".join(out)

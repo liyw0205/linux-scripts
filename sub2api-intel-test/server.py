@@ -678,7 +678,7 @@ def is_admin(token: str) -> bool:
     with CACHE_LOCK:
         cached = AUTH_CACHE.get(key)
         if cached and cached[0] > now:
-            return True
+            return bool(cached[1])
     try:
         req = urllib.request.Request(AUTH_URL, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=6) as resp:
@@ -690,7 +690,7 @@ def is_admin(token: str) -> bool:
     with CACHE_LOCK:
         if len(AUTH_CACHE) > 512:
             AUTH_CACHE.clear()
-        AUTH_CACHE[key] = (now + (60 if ok else 2), ok)
+        AUTH_CACHE[key] = (now + (60 if ok else 5), ok)
     return ok
 
 
@@ -716,12 +716,17 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, value: dict) -> None
     compressed = "gzip" in handler.headers.get("Accept-Encoding", "").lower() and len(payload) >= 1024
     if compressed:
         payload = gzip.compress(payload, compresslevel=4)
+    close_conn = status >= 400 or bool(getattr(handler, "close_connection", False))
+    if close_conn:
+        handler.close_connection = True
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(payload)))
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Vary", "Accept-Encoding")
     handler.send_header("X-Content-Type-Options", "nosniff")
+    if close_conn:
+        handler.send_header("Connection", "close")
     if compressed:
         handler.send_header("Content-Encoding", "gzip")
     handler.end_headers()
@@ -731,6 +736,7 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, value: dict) -> None
 class Handler(BaseHTTPRequestHandler):
     server_version = "Sub2APIIntelTest/1.0"
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, _format: str, *_args: object) -> None:
         return

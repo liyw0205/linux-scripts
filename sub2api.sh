@@ -318,7 +318,7 @@ BEGIN
   IF action = 'check' THEN
     IF jsonb_array_length(items) - (
       SELECT COUNT(*) FROM jsonb_array_elements(items) e
-      WHERE e->>'id' IN ('sub2api-model-status', 'sub2api-usage-details')
+      WHERE e->>'id' = 'sub2api-model-status'
     ) + 1 > 20 THEN
       RAISE EXCEPTION 'custom_menu_items has no room for the Sub2API model status entry';
     END IF;
@@ -332,8 +332,7 @@ BEGIN
     ON CONFLICT (key) DO NOTHING;
   SELECT COALESCE(jsonb_agg(e ORDER BY ord), '[]'::jsonb)
     INTO items FROM jsonb_array_elements(items) WITH ORDINALITY AS entries(e, ord)
-    WHERE e->>'id' IS DISTINCT FROM 'sub2api-model-status'
-      AND e->>'id' IS DISTINCT FROM 'sub2api-usage-details';
+    WHERE e->>'id' IS DISTINCT FROM 'sub2api-model-status';
 
   IF action = 'register' THEN
     IF jsonb_array_length(items) + 1 > 20 THEN
@@ -679,17 +678,26 @@ intel_test_asset_dir() {
 }
 
 remove_intel_test_ui() {
-  local asset_dir host_name=""
+  local asset_dir host_name="" resolved_menu_url=""
   asset_dir="$(intel_test_asset_dir)"
-  if resolve_intel_test_menu_url 2>/dev/null; then
-    host_name="$(model_status_menu_host "$INTEL_TEST_MENU_URL" 2>/dev/null || true)"
+  # Resolve in a subshell so die/exit inside URL resolution can never abort cleanup.
+  resolved_menu_url="$(resolve_intel_test_menu_url >/dev/null 2>&1 && printf '%s' "$INTEL_TEST_MENU_URL")" || resolved_menu_url=""
+  if [ -n "$resolved_menu_url" ]; then
+    host_name="$(python3 - "$resolved_menu_url" <<'PYRMHOST'
+import sys
+from urllib.parse import urlsplit
+try:
+    print(urlsplit(sys.argv[1]).hostname or "")
+except ValueError:
+    print("")
+PYRMHOST
+)"
   fi
-  if docker inspect "$POSTGRES_CONTAINER" >/dev/null 2>&1; then
-    if [ -n "$INTEL_TEST_MENU_URL" ]; then
-      intel_test_menu remove >/dev/null || echo "提示：菜单项移除未完成，请检查数据库" >&2
-      if [ -f "$asset_dir/refresh_menu.py" ]; then
-        python3 "$asset_dir/refresh_menu.py" || echo "提示：Sub2API 设置缓存稍后自动刷新" >&2
-      fi
+  if [ -n "$resolved_menu_url" ] && docker inspect "$POSTGRES_CONTAINER" >/dev/null 2>&1; then
+    INTEL_TEST_MENU_URL="$resolved_menu_url"
+    ( intel_test_menu remove >/dev/null ) || echo "提示：菜单项移除未完成，请检查数据库" >&2
+    if [ -f "$asset_dir/refresh_menu.py" ]; then
+      python3 "$asset_dir/refresh_menu.py" || echo "提示：Sub2API 设置缓存稍后自动刷新" >&2
     fi
   fi
   systemctl disable --now sub2api-intel-test-ui.service >/dev/null 2>&1 || true

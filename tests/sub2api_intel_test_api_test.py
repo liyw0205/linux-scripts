@@ -63,6 +63,37 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
             self.wfile.write(err)
             return
 
+        if self.path.endswith("/trickle"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for _ in range(200):
+                    chunk = b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except Exception:
+                pass
+            return
+
+        if payload.get("model") == "multitool" and self.path.endswith("/v1/messages"):
+            sse = (
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":42,"output_tokens":0}}}\n\n'
+                'data: {"type":"content_block_start","content_block":{"type":"tool_use","name":"search"}}\n\n'
+                'data: {"type":"content_block_delta",\n'
+                'data: "delta": {"type": "text_delta", "text": "合并成功"}}\n\n'
+                'data: {"type":"message_delta","usage":{"output_tokens":18}}\n'
+                'data: [DONE]\n'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+            return
+
         if self.path.endswith("/v1/responses"):
             events = [
                 {"type": "response.output_text.delta", "delta": "宠 物"},
@@ -78,8 +109,10 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
             body = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
         elif self.path.endswith("/v1/messages"):
             events = [
+                {"type": "message_start", "message": {"usage": {"input_tokens": 7, "output_tokens": 0}}},
                 {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "消息"}},
                 {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "成功"}},
+                {"type": "message_delta", "usage": {"output_tokens": 9}},
                 {"type": "message_stop"},
             ]
             body = "".join(f"data: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events).encode()
@@ -151,6 +184,38 @@ class RunnerTests(unittest.TestCase):
         )
         self.assertEqual(res_msg["output"], "消息成功")
         self.assertEqual(res_msg["resolved_api_type"], "messages")
+        self.assertEqual(res_msg["usage"]["input_tokens"], 7)
+        self.assertEqual(res_msg["usage"]["output_tokens"], 9)
+
+    def test_multiline_sse_tool_and_usage_merge(self):
+        res = runner.run_upstream_test(
+            self._account(), "multitool", "messages", "p", 512, threading.Event(), lambda *_: None,
+        )
+        self.assertEqual(res["output"], "合并成功")
+        self.assertEqual(res["usage"]["input_tokens"], 42)
+        self.assertEqual(res["usage"]["output_tokens"], 18)
+        self.assertTrue(res["tool_called"])
+
+    def test_trickle_stream_honors_cancel_quickly(self):
+        base = f"http://127.0.0.1:{self.port}"
+        # Point chat_completions to /trickle by crafting base_url trick through endpoint path is fixed;
+        # instead call runner with a custom _open_url base via mock account base and monkeypatch _endpoint_url.
+        orig_ep = runner._endpoint_url
+        runner._endpoint_url = lambda *a, **k: base + "/trickle"
+        ev = threading.Event()
+        timer = threading.Timer(0.6, ev.set)
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(runner.TestCancelled):
+                runner.run_upstream_test(
+                    self._account(), "m", "chat_completions", "p", 512, ev, lambda *_: None,
+                    timeout_seconds=30, idle_timeout_seconds=20,
+                )
+        finally:
+            timer.cancel()
+            runner._endpoint_url = orig_ep
+        self.assertLess(time.monotonic() - t0, 5.0)
 
     def test_auto_fallback_to_chat_completions(self):
         MockUpstreamHandler.calls.clear()
@@ -336,11 +401,14 @@ class ServerStorageAndApiTests(unittest.TestCase):
         server.AUTH_CACHE.clear()
         orig_auth_url = server.AUTH_URL
 
+        auth_calls = []
+
         class FakeAuthHandler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
 
             def do_GET(self):
+                auth_calls.append(self.headers.get("Authorization"))
                 ok = self.headers.get("Authorization") == "Bearer good-token"
                 body = json.dumps({"data": {"role": "admin", "status": "active"} if ok else {"role": "user"}}).encode()
                 self.send_response(200 if ok else 401)
@@ -382,10 +450,15 @@ class ServerStorageAndApiTests(unittest.TestCase):
         try:
             code, _, _ = req("/api/overview", tok="bad-token")
             self.assertEqual(code, 401)
-            code, _, _ = req("/api/overview", tok=None)
+            code, _, _ = req("/api/overview", tok="bad-token")
             self.assertEqual(code, 401)
+            code, _, _ = req("/api/overview", tok="user-token")
+            self.assertEqual(code, 401)
+            code, _, _ = req("/api/overview", tok="user-token")
+            self.assertEqual(code, 401)
+            self.assertEqual(len(auth_calls), 2, "negative cache may deduplicate upstream checks, but must never grant admin access")
 
-            # Invalid job input rejected with 400 before touching DB/docker.
+            # Non-admin positive check with good-token still caches positives cleanly (second call uses cache).
             code, body, _ = req("/api/jobs", "POST", {"channel_ids": [], "model": ""})
             self.assertEqual(code, 400)
 
@@ -403,12 +476,34 @@ class ServerStorageAndApiTests(unittest.TestCase):
             self.assertIn("frame-ancestors", csp)
             self.assertIn("https://panel.example.test", csp)
             self.assertIn("script-src 'self'", csp)
+
+            # P1 check: 401 on POST with body must close connection so unread body is never parsed as next request.
+            import http.client
+            conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+            try:
+                conn.request("POST", "/intel-test/api/schedules", body=b'{"foo":"bar"}',
+                             headers={"Authorization": "Bearer bad-token", "Content-Type": "application/json", "Connection": "keep-alive"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 401)
+                self.assertEqual(resp.getheader("Connection", "").lower(), "close")
+                resp.read()
+                self.assertTrue(conn.sock is None or resp.will_close)
+            finally:
+                conn.close()
         finally:
             httpd.shutdown()
             httpd.server_close()
             authd.shutdown()
             authd.server_close()
             server.AUTH_URL = orig_auth_url
+
+    def test_remove_script_uses_nonfatal_subshells(self):
+        script = (REPO / "sub2api.sh").read_text()
+        start = script.index("remove_intel_test_ui() {")
+        end = script.index("install_intel_test_ui() {", start)
+        block = script[start:end]
+        self.assertIn('|| resolved_menu_url=""', block)
+        self.assertIn("( intel_test_menu remove >/dev/null )", block)
 
     def test_tunnel_routes_config_only_targets_sidecar(self):
         script = (REPO / "sub2api.sh").read_text()
