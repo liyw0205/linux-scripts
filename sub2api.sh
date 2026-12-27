@@ -115,11 +115,10 @@ asset_dir_complete() {
 
 fetch_release_asset() {
   # $1 = component tarball name (sub2api-intel-test | sub2api-model-status)
-  # remaining args = required files inside the archive
-  local component="$1"
-  shift
+  # $2 = install dir; remaining args = required files inside the archive
+  local component="$1" install_dir="$2"
+  shift 2
   local required=("$@")
-  local install_dir="/usr/local/lib/sub2api/${component#sub2api-}"
   [ "$SUB2API_NO_AUTO_DOWNLOAD" = "1" ] && return 1
   if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
     echo "提示：本机没有 curl 或 wget，无法自动下载 $component 资源；请手动放置到 $install_dir" >&2
@@ -190,7 +189,7 @@ resolve_asset_dir() {
     return 0
   fi
   if [ "$SUB2API_FORCE_ASSET_DOWNLOAD" = "1" ]; then
-    fetch_release_asset "$component" "${required[@]}"
+    fetch_release_asset "$component" "$installed" "${required[@]}"
     return $?
   fi
   if asset_dir_complete "$adjacent" "${required[@]}"; then
@@ -201,7 +200,7 @@ resolve_asset_dir() {
     printf '%s\n' "$installed"
     return 0
   fi
-  fetch_release_asset "$component" "${required[@]}"
+  fetch_release_asset "$component" "$installed" "${required[@]}"
 }
 
 normalize_public_base_url() {
@@ -986,7 +985,7 @@ deploy_sub2api() {
     done
   elif asset_dir_complete "$asset_target" "${MODEL_STATUS_ASSET_FILES[@]}"; then
     echo "提示：脚本旁没有 sub2api-model-status，沿用已安装的 $asset_target 资源。"
-  elif fetched="$(fetch_release_asset sub2api-model-status "${MODEL_STATUS_ASSET_FILES[@]}")"; then
+  elif fetched="$(fetch_release_asset sub2api-model-status "$asset_target" "${MODEL_STATUS_ASSET_FILES[@]}")"; then
     echo "已从 GitHub Release 自动下载模型状态资源: $fetched"
   else
     echo "提示：未找到 sub2api-model-status 资源且自动下载失败，跳过模型状态资源安装。"
@@ -1001,7 +1000,7 @@ deploy_sub2api() {
     done
   elif asset_dir_complete "$intel_asset_target" "${INTEL_TEST_ASSET_FILES[@]}"; then
     echo "提示：脚本旁没有 sub2api-intel-test，沿用已安装的 $intel_asset_target 资源。"
-  elif fetched="$(fetch_release_asset sub2api-intel-test "${INTEL_TEST_ASSET_FILES[@]}")"; then
+  elif fetched="$(fetch_release_asset sub2api-intel-test "$intel_asset_target" "${INTEL_TEST_ASSET_FILES[@]}")"; then
     echo "已从 GitHub Release 自动下载降智测试资源: $fetched"
   else
     die "intel test assets not found beside script: $intel_source（且自动下载失败）"
