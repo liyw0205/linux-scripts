@@ -28,6 +28,7 @@ def block(host: str, port: int) -> str:
             lines.extend([
                 f"    location {loc} {{",
                 f"        proxy_pass {pass_url};",
+                f"        proxy_set_header X-Forwarded-Prefix {exact};",
                 "        proxy_http_version 1.1;",
                 "        proxy_set_header Host $host;",
                 "        proxy_set_header X-Real-IP $remote_addr;",

@@ -694,20 +694,15 @@ def is_admin(token: str) -> bool:
     return ok
 
 
-def frame_ancestors(query: str) -> str:
-    origins = {"'self'", FRAME_ORIGIN}
+def frame_ancestors(_query: str = "") -> str:
+    # Allow embedding from any HTTP(S) admin origin/port (e.g. IP:port or custom domain).
+    # Data/API endpoints still strictly require an admin Bearer token, never cookies alone.
+    origins = {"'self'", "http:", "https:"}
+    if FRAME_ORIGIN and FRAME_ORIGIN.startswith("https://"):
+        origins.add(FRAME_ORIGIN)
     for item in FRAME_ANCESTORS:
         if re.fullmatch(r"https?://(?:\*\.)?[A-Za-z0-9.-]+(?::[0-9]{1,5})?", item):
             origins.add(item)
-    params = parse_qs(query or "")
-    for key in ("src_host", "src_url", "parent"):
-        for raw in params.get(key, []):
-            try:
-                parsed = urlsplit(raw.strip())
-                if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username:
-                    origins.add(urlunsplit((parsed.scheme, parsed.netloc, "", "", "")))
-            except ValueError:
-                continue
     return " ".join(sorted(origins))
 
 
@@ -812,6 +807,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
             self.send_header(
                 "Content-Security-Policy",
                 "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
@@ -822,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if not path.startswith("/api"):
-            self._serve_static(path, parsed.query)
+            self._serve_static(path, parsed.query, self.path)
             return
 
         if not self._authorize():
@@ -844,7 +840,8 @@ class Handler(BaseHTTPRequestHandler):
                     send_json(self, 404, {"message": "任务不存在"})
                     return
                 ticket = make_preview_ticket(job_id)
-                job["preview_url"] = f"{PUBLIC_PREFIX}/preview/{job_id}?ticket={ticket}"
+                # Relative URL: the browser resolves it against the current page address (<base>).
+                job["preview_url"] = f"preview/{job_id}?ticket={ticket}"
                 send_json(self, 200, {"job": job})
             elif path.startswith("/api/channels/") and path.endswith("/models"):
                 cid = int(path.split("/")[3])
@@ -909,13 +906,38 @@ class Handler(BaseHTTPRequestHandler):
             "api_types": API_TYPES,
         })
 
-    def _serve_static(self, path: str, query: str) -> None:
+    def _public_base_href(self, raw_request_path: str) -> str:
+        """Compute directory href relative to current origin so <base> uses the page's own address."""
+        candidate = (self.headers.get("X-Forwarded-Prefix") or "").strip()
+        if not candidate or not candidate.startswith("/"):
+            path_only = urlsplit(raw_request_path).path.rstrip("/")
+            for prefix in ("/sub2api-intel-test", "/intel-test"):
+                if path_only == prefix or path_only.startswith(prefix + "/"):
+                    candidate = prefix
+                    break
+            else:
+                ref = urlsplit(self.headers.get("Referer") or "").path.rstrip("/")
+                for prefix in ("/sub2api-intel-test", "/intel-test"):
+                    if ref == prefix or ref.startswith(prefix + "/"):
+                        candidate = prefix
+                        break
+        if not candidate or candidate == "/" or not re.fullmatch(r"/[A-Za-z0-9/_-]+", candidate):
+            candidate = "/intel-test"
+        return candidate.rstrip("/") + "/"
+
+    def _serve_static(self, path: str, query: str, raw_request_path: str = "") -> None:
         asset = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
         if asset not in ("index.html", "app.js", "styles.css"):
             send_json(self, 404, {"message": "not found"})
             return
         try:
             payload = (ROOT / asset).read_bytes()
+            if asset == "index.html":
+                base_tag = '<base href="' + self._public_base_href(raw_request_path or path) + '">'
+                html_text = payload.decode("utf-8")
+                if "<base " not in html_text:
+                    html_text = html_text.replace("</head>", "  " + base_tag + "\n</head>", 1)
+                payload = html_text.encode("utf-8")
         except OSError:
             send_json(self, 500, {"message": "页面资源不可用"})
             return

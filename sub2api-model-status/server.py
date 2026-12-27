@@ -46,7 +46,7 @@ WITH events AS (
     COALESCE(NULLIF(BTRIM(u.upstream_model), ''),
              NULLIF(BTRIM(u.upstream_response_model), '')) AS upstream_model,
     NULLIF(BTRIM(u.model_mapping_chain), '') AS mapping_chain,
-    u.first_token_ms, u.input_tokens, u.output_tokens,
+    u.first_token_ms, u.input_tokens, u.output_tokens, u.user_agent,
     COALESCE(u.cache_read_tokens, 0)::bigint + COALESCE(
       NULLIF(u.cache_creation_tokens, 0)::bigint,
       COALESCE(u.cache_creation_5m_tokens, 0)::bigint +
@@ -68,6 +68,7 @@ WITH events AS (
     NULLIF(BTRIM(o.upstream_model), '') AS upstream_model,
     NULL::text AS mapping_chain,
     NULL::bigint AS first_token_ms, 0::bigint AS input_tokens, 0::bigint AS output_tokens,
+    o.user_agent,
     0::bigint AS cache_tokens,
     NULL::bigint AS duration_ms, false AS stream
   FROM ops_error_logs AS o
@@ -81,10 +82,10 @@ WITH events AS (
          ELSE COALESCE('request:' || NULLIF(BTRIM(u.request_id), ''), 'usage:' || u.id)
     END AS request_key,
     COALESCE(NULLIF(BTRIM(u.requested_model), ''), NULLIF(BTRIM(u.model), '')) AS model_name,
-    u.first_token_ms, u.output_tokens, u.duration_ms, u.stream
+    u.first_token_ms, u.output_tokens, u.duration_ms, u.stream, u.user_agent
   FROM (
     SELECT id, api_key_id, account_id, created_at, request_id, requested_model, model,
-      first_token_ms, output_tokens, duration_ms, stream
+      first_token_ms, output_tokens, duration_ms, stream, user_agent
     FROM usage_logs
     WHERE created_at < NOW()
     ORDER BY created_at DESC, id DESC
@@ -98,10 +99,10 @@ WITH events AS (
     END AS request_key,
     COALESCE(NULLIF(BTRIM(o.requested_model), ''), NULLIF(BTRIM(o.model), '')) AS model_name,
     NULL::bigint AS first_token_ms, NULL::bigint AS output_tokens,
-    NULL::bigint AS duration_ms, false AS stream
+    NULL::bigint AS duration_ms, false AS stream, o.user_agent
   FROM (
     SELECT id, api_key_id, account_id, created_at, request_id, client_request_id,
-      requested_model, model, request_type, status_code, error_type, is_count_tokens
+      requested_model, model, request_type, status_code, error_type, is_count_tokens, user_agent
     FROM ops_error_logs
     WHERE created_at < NOW()
       AND (COALESCE(status_code, 0) >= 400 OR error_type = 'cyber_policy')
@@ -112,7 +113,7 @@ WITH events AS (
 ), recent_requests AS (
   SELECT DISTINCT ON (api_key_id, request_key, model_name)
     id, account_id, model_name, failed, created_at,
-    first_token_ms, output_tokens, duration_ms, stream
+    first_token_ms, output_tokens, duration_ms, stream, user_agent
   FROM recent_events
   WHERE model_name IS NOT NULL
   ORDER BY api_key_id, request_key, model_name, failed DESC, created_at DESC, id DESC
@@ -144,7 +145,7 @@ WITH events AS (
   GROUP BY model_name, account_id
 ), requests AS (
   SELECT DISTINCT ON (api_key_id, request_key, model_name)
-    account_id, model_name, upstream_model, mapping_chain, failed, created_at,
+    id, account_id, model_name, upstream_model, mapping_chain, user_agent, failed, created_at,
     input_tokens, output_tokens, cache_tokens
   FROM events
   WHERE model_name IS NOT NULL
@@ -161,7 +162,10 @@ WITH events AS (
     COALESCE(SUM(input_tokens) FILTER (WHERE NOT failed), 0)::bigint AS input_tokens,
     COALESCE(SUM(output_tokens) FILTER (WHERE NOT failed), 0)::bigint AS output_tokens,
     COALESCE(SUM(cache_tokens) FILTER (WHERE NOT failed), 0)::bigint AS cache_tokens,
-    MAX(created_at) AS last_request_at
+    MAX(created_at) AS last_request_at,
+    MAX(created_at) FILTER (WHERE NULLIF(BTRIM(user_agent), '') IS NOT NULL) AS recent_user_agent_at,
+    (ARRAY_AGG(user_agent ORDER BY created_at DESC, id DESC)
+      FILTER (WHERE NULLIF(BTRIM(user_agent), '') IS NOT NULL))[1] AS recent_user_agent
   FROM bucketed
   GROUP BY account_id, model_name, upstream_model, mapping_chain, bucket_epoch
 ), enriched AS (
@@ -198,6 +202,7 @@ FROM (
     upstream_model, mapping_chain,
     model_recent_avg_first_response_time, model_recent_avg_output_token_speed,
     channel_recent_avg_first_response_time, channel_recent_avg_output_token_speed,
+    recent_user_agent, EXTRACT(EPOCH FROM recent_user_agent_at)::bigint AS recent_user_agent_at_epoch,
     bucket_epoch, request_count, success_count, error_count, input_tokens, output_tokens, cache_tokens,
     EXTRACT(EPOCH FROM last_request_at)::bigint AS last_request_epoch
   FROM enriched
@@ -388,6 +393,8 @@ def build_status(rows: list[dict], hours: int) -> dict:
             "total_tokens": 0,
             "recent_avg_first_response_time": float(row.get("model_recent_avg_first_response_time") or 0),
             "recent_avg_output_token_speed": float(row.get("model_recent_avg_output_token_speed") or 0),
+            "recent_user_agent": "",
+            "_recent_user_agent_at": 0,
             "channels": {},
             "mappings": {},
             "timeline_slots": {},
@@ -413,6 +420,8 @@ def build_status(rows: list[dict], hours: int) -> dict:
             "total_tokens": 0,
             "recent_avg_first_response_time": float(row.get("channel_recent_avg_first_response_time") or 0),
             "recent_avg_output_token_speed": float(row.get("channel_recent_avg_output_token_speed") or 0),
+            "recent_user_agent": "",
+            "_recent_user_agent_at": 0,
             "mappings": {},
             "timeline_slots": {},
             "last_request_epoch": 0,
@@ -447,6 +456,14 @@ def build_status(rows: list[dict], hours: int) -> dict:
         last_request = int(row["last_request_epoch"] or 0)
         model["last_request_epoch"] = max(model["last_request_epoch"], last_request)
         channel["last_request_epoch"] = max(channel["last_request_epoch"], last_request)
+        user_agent = text_value(row.get("recent_user_agent"))
+        user_agent_at = int(row.get("recent_user_agent_at_epoch") or 0)
+        if user_agent and user_agent_at >= model["_recent_user_agent_at"]:
+            model["recent_user_agent"] = user_agent
+            model["_recent_user_agent_at"] = user_agent_at
+        if user_agent and user_agent_at >= channel["_recent_user_agent_at"]:
+            channel["recent_user_agent"] = user_agent
+            channel["_recent_user_agent_at"] = user_agent_at
 
     output = []
     for model in models.values():
@@ -459,6 +476,7 @@ def build_status(rows: list[dict], hours: int) -> dict:
         model["time_window"] = {1: "1h", 6: "6h", 24: "24h", 168: "7d", 720: "30d"}[hours]
         model["channel_count"] = len(model["channels"])
         model["last_request_at"] = model.pop("last_request_epoch")
+        model.pop("_recent_user_agent_at", None)
         model["slot_data"] = series_for(model.pop("timeline_slots"), now_epoch, slot_seconds, slot_count)
         mappings = []
         for mapping in model.pop("mappings").values():
@@ -475,6 +493,7 @@ def build_status(rows: list[dict], hours: int) -> dict:
             channel["generated_at"] = now_epoch
             channel["time_window"] = {1: "1h", 6: "6h", 24: "24h", 168: "7d", 720: "30d"}[hours]
             channel["last_request_at"] = channel.pop("last_request_epoch")
+            channel.pop("_recent_user_agent_at", None)
             channel["slot_data"] = series_for(channel.pop("timeline_slots"), now_epoch, slot_seconds, slot_count)
             mappings = []
             for mapping in channel.pop("mappings").values():

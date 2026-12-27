@@ -870,7 +870,8 @@ deploy_sub2api() {
   install -m 755 "${source_path}" "${install_path}"
   local base_dir="$(cd "$(dirname "$source_path")" && pwd)"
   local asset_source="$base_dir/sub2api-model-status"
-  if [ -d "$asset_source" ]; then
+  if [ -d "$asset_source" ] && [ -f "$asset_source/server.py" ] && [ -f "$asset_source/index.html" ] \
+     && [ -f "$asset_source/nginx_patch.py" ] && [ -f "$asset_source/refresh_menu.py" ]; then
     install -d -m 0755 "$asset_target"
     install -m 0644 "$asset_source"/server.py "$asset_source"/index.html \
       "$asset_source"/app.js "$asset_source"/styles.css "$asset_source"/nginx_patch.py "$asset_source"/refresh_menu.py "$asset_target/"

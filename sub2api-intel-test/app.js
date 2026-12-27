@@ -18,9 +18,10 @@
     try { history.replaceState(null, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash); } catch (_e) {}
   }
 
-  var pathName = window.location.pathname || "/intel-test";
-  var basePrefix = pathName.indexOf("/sub2api-intel-test") === 0 ? "/sub2api-intel-test" : "/intel-test";
-  var API_BASE = basePrefix + "/api";
+  // Resolve all URLs from the current page address (<base> injected per request), never a fixed base URL.
+  function currentUrl(rel) {
+    return new URL(rel, document.baseURI || window.location.href).href;
+  }
 
   var PRESETS_FALLBACK = {
     ascii_pet: {
@@ -126,7 +127,7 @@
       headers["Content-Type"] = "application/json";
       if (typeof opts.body !== "string") opts = Object.assign({}, opts, { body: JSON.stringify(opts.body) });
     }
-    return fetch(API_BASE + path, {
+    return fetch(currentUrl("api" + path), {
       method: opts.method || "GET",
       headers: headers,
       body: opts.body,
@@ -415,16 +416,16 @@
       var scale = m.shape_count != null ? (m.shape_count + " 图形") : m.art_lines != null ? (m.art_lines + " 行") : ((j.output_chars || 0) + " 字");
       var srcBadge = j.source === "schedule" ? '<span class="it-badge it-badge-muted">定时</span>' : "";
       return "<tr>" +
-        '<td style="white-space:nowrap">' + esc(fmtTime(j.finished_at || j.created_at)) + "</td>" +
-        "<td><div>" + esc(j.channel_name) + '</div><div class="it-cell-sub">#' + j.channel_id + "</div></td>" +
-        '<td><div class="it-model-cell" title="' + esc(j.requested_model) + '">' + esc(j.requested_model) + "</div>" +
-        (j.upstream_model && j.upstream_model !== j.requested_model ? '<div class="it-cell-sub" title="' + esc(j.upstream_model) + '">→ ' + esc(j.upstream_model) + "</div>" : "") + "</td>" +
-        "<td>" + esc(API_LABELS[j.resolved_api_type || j.api_type] || j.api_type) + "</td>" +
-        '<td><div>' + esc(promptLabel(j)) + "</div>" + srcBadge + "</td>" +
-        "<td>" + verdictBadge(j.verdict) + "</td>" +
-        '<td><div>' + (j.status === "failed" ? '<span class="it-danger-text">失败</span>' : j.status === "cancelled" ? "已取消" : fmtDuration(j.duration_ms)) + '</div><div class="it-cell-sub">' + esc(scale) + "</div></td>" +
-        "<td>" + manualBadge(j.manual_rating) + "</td>" +
-        '<td><div class="it-row-actions">' +
+        '<td data-label="时间" style="white-space:nowrap">' + esc(fmtTime(j.finished_at || j.created_at)) + "</td>" +
+        '<td data-label="渠道"><div class="it-td-box"><strong>' + esc(j.channel_name) + '</strong><span class="it-cell-sub">#' + j.channel_id + '</span></div></td>' +
+        '<td data-label="模型"><div class="it-td-box"><span class="it-model-cell" title="' + esc(j.requested_model) + '">' + esc(j.requested_model) + '</span>' +
+        (j.upstream_model && j.upstream_model !== j.requested_model ? '<span class="it-cell-sub" title="' + esc(j.upstream_model) + '">→ ' + esc(j.upstream_model) + '</span>' : '') + '</div></td>' +
+        '<td data-label="接口">' + esc(API_LABELS[j.resolved_api_type || j.api_type] || j.api_type) + '</td>' +
+        '<td data-label="提示词/来源"><div class="it-td-box"><span>' + esc(promptLabel(j)) + '</span>' + srcBadge + '</div></td>' +
+        '<td data-label="启发式初判">' + verdictBadge(j.verdict) + '</td>' +
+        '<td data-label="耗时/规模"><div class="it-td-box">' + (j.status === 'failed' ? '<span class="it-danger-text">失败</span>' : j.status === 'cancelled' ? '已取消' : fmtDuration(j.duration_ms)) + '<span class="it-cell-sub">' + esc(scale) + '</span></div></td>' +
+        '<td data-label="人工评级">' + manualBadge(j.manual_rating) + "</td>" +
+        '<td data-label="操作"><div class="it-row-actions">' +
         '<button type="button" class="it-btn it-btn-xs" data-view-job="' + esc(j.id) + '">详情</button>' +
         '<button type="button" class="it-btn it-btn-xs it-btn-ghost it-danger-text" data-del-job="' + esc(j.id) + '" title="删除此条记录">删除</button>' +
         "</div></td></tr>";
@@ -529,7 +530,9 @@
     } else if (j.prompt_kind === "svg") {
       tabButtons = tabDef("preview", "动画 / 矢量预览") + tabDef("code", "提取的代码") + tabDef("raw", "完整原始回复");
       if (state.detailTab === "preview") {
-        var ticketSrc = (j.preview_url || "") + "&ts=" + encodeURIComponent(Math.floor(Date.now() / 30000));
+        var pvUrl = new URL(j.preview_url || ("preview/" + j.id), document.baseURI || window.location.href);
+        pvUrl.searchParams.set("_t", String(Math.floor(Date.now() / 30000)));
+        var ticketSrc = pvUrl.href;
         if (j.status === "running") {
           paneHtml = '<pre class="it-code-pre">' + esc(j.output || "等待模型输出 HTML / SVG 代码…完成后即可查看动画预览。") + "</pre>";
         } else {
@@ -567,7 +570,9 @@
       '<div class="it-tabs">' + tabButtons +
       '<span class="it-tab-spacer"></span>' +
       (j.prompt_kind === "ascii" && state.detailTab === "preview"
-        ? '<button type="button" class="it-btn it-btn-xs" data-ascii-zoom="-1">A-</button><button type="button" class="it-btn it-btn-xs" data-ascii-zoom="1">A+</button>' : "") +
+        ? '<button type="button" class="it-btn it-btn-xs" data-ascii-zoom="-1" title="缩小字号">A-</button>' +
+          '<button type="button" class="it-btn it-btn-xs" data-ascii-zoom="1" title="放大字号">A+</button>' +
+          '<button type="button" class="it-btn it-btn-xs" data-ascii-fit="1" title="自动缩放以完整显示当前宽度">适应</button>' : "") +
       (j.status !== "running" && j.status !== "queued"
         ? '<button type="button" class="it-btn it-btn-xs" data-copy-output="1">复制全文</button>' : "") +
       (j.prompt_kind === "svg" && j.status !== "running" && state.detailTab === "preview"
@@ -946,8 +951,23 @@
       }
       return;
     }
+    var fitBtn = e.target.closest("[data-ascii-fit]");
+    if (fitBtn) {
+      var paneEl = document.getElementById("it-viewer-pane");
+      var preEl = document.getElementById("it-ascii-viewer");
+      if (paneEl && preEl) {
+        var avail = Math.max(80, paneEl.clientWidth - 20);
+        var actual = preEl.scrollWidth || preEl.clientWidth || avail;
+        state.asciiFontSize = Math.max(5, Math.min(26, +(state.asciiFontSize * (avail / Math.max(1, actual))).toFixed(1)));
+        preEl.style.fontSize = state.asciiFontSize + "px";
+        preEl.parentElement.scrollLeft = 0;
+      }
+      return;
+    }
     if (e.target.closest("[data-open-preview-win]")) {
-      if (state.detailJob && state.detailJob.preview_url) window.open(state.detailJob.preview_url, "_blank", "noopener");
+      if (state.detailJob && state.detailJob.preview_url) {
+        window.open(new URL(state.detailJob.preview_url, document.baseURI || window.location.href).href, "_blank", "noopener");
+      }
       return;
     }
     var rerunBtn = e.target.closest("[data-rerun-job]");

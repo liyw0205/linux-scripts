@@ -474,8 +474,23 @@ class ServerStorageAndApiTests(unittest.TestCase):
             self.assertEqual(code, 200)
             csp = hdrs.get("Content-Security-Policy", "")
             self.assertIn("frame-ancestors", csp)
-            self.assertIn("https://panel.example.test", csp)
+            self.assertIn("https:", csp)
             self.assertIn("script-src 'self'", csp)
+            html_served = body.get("_raw", "") if isinstance(body, dict) else ""
+            # Fetch raw HTML to assert <base> uses current directory and relative asset paths.
+            raw_html_req = urllib.request.Request(base + "/intel-test", headers={})
+            with urllib.request.urlopen(raw_html_req, timeout=5) as r:
+                raw_html = r.read().decode()
+            self.assertIn('<base href="/intel-test/">', raw_html)
+            self.assertIn('href="styles.css"', raw_html)
+            self.assertIn('src="app.js"', raw_html)
+
+            # Preview URL in job API responses must be relative (resolved against document.baseURI).
+            srv_src = (PKG / "server.py").read_text()
+            self.assertIn('job["preview_url"] = f"preview/{job_id}?ticket={ticket}"', srv_src)
+            self.assertNotIn('href="/intel-test/', (PKG / "index.html").read_text())
+            self.assertNotIn('src="/intel-test/', (PKG / "index.html").read_text())
+            self.assertNotIn("API_BASE", (PKG / "app.js").read_text())
 
             # P1 check: 401 on POST with body must close connection so unread body is never parsed as next request.
             import http.client
