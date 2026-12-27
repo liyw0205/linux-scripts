@@ -440,3 +440,12 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .it-answer-big { font-size: 19px; }
   .it-answer-hero.is-candy .it-answer-big { font-size: 38px; }
 }
+
+.it-ascii-pre { line-height: 1 !important; letter-spacing: 0 !important; font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace !important; font-variant-ligatures: none; }
+.it-canvas-wrap { min-height: 200px; display: flex; align-items: center; justify-content: center; padding: 10px 0; background: #ffffff; overflow: auto; }
+#it-ascii-canvas { display: block; image-rendering: pixelated; border: 1px solid #e5e7eb; background: #fff; }
+@media (max-width: 760px) {
+  .it-viewer-pane { max-height: none; }
+  #it-viewer-pane .it-canvas-wrap { max-height: 56vh; }
+  #it-viewer-pane .it-ascii-pre { max-height: 52vh; overflow: auto; }
+}

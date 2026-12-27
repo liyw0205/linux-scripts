@@ -107,6 +107,7 @@
     detailJob: null,
     detailTab: "preview",
     asciiFontSize: 14,
+    asciiMode: null,
     reviewRating: "",
     detailScrollBottom: true,
     schedulePresetCustomTouched: false
@@ -713,6 +714,7 @@
     el["it-detail-title"].textContent = "测试详情";
     el["it-detail-badges"].innerHTML = "";
     state.detailTab = "preview";
+    state.asciiMode = null;
     state.reviewRating = "";
     state.detailScrollBottom = true;
     api("/jobs/" + jobId).then(function (data) {
@@ -824,12 +826,17 @@
     var paneHtml = "";
     var tabButtons = "";
     if (j.prompt_kind === "ascii") {
-      tabButtons = tabDef("preview", "字符画视图") + tabDef("raw", "完整原始回复");
-      if (state.detailTab === "preview") {
-        var art = extractAsciiArt(j.output || "");
-        paneHtml = '<pre class="it-ascii-pre" id="it-ascii-viewer" style="font-size:' + state.asciiFontSize + 'px">' + esc(art || (j.status === "running" ? "模型正在生成中…" : "（无字符画内容）")) + "</pre>";
-      } else {
+      var artNow = extractAsciiArt(j.output || "");
+      if (!state.asciiMode) state.asciiMode = isBlockArt(artNow) ? "pixels" : "text";
+      tabButtons = tabDef("preview", "像素视图") + tabDef("ascii_text", "字符文本") + tabDef("raw", "完整原始回复");
+      if (state.detailTab === "ascii_text") state.asciiMode = "text";
+      else if (state.detailTab === "preview") state.asciiMode = isBlockArt(artNow) ? state.asciiMode : "text";
+      if (state.detailTab === "raw") {
         paneHtml = '<pre class="it-code-pre" id="it-raw-viewer">' + esc(j.output || (j.status === "running" ? "模型正在生成中…" : "")) + "</pre>";
+      } else if (state.asciiMode === "pixels") {
+        paneHtml = '<div class="it-canvas-wrap"><canvas id="it-ascii-canvas" aria-label="字符画像素渲染"></canvas></div>';
+      } else {
+        paneHtml = '<pre class="it-ascii-pre" id="it-ascii-viewer" style="font-size:' + state.asciiFontSize + 'px">' + esc(artNow || (j.status === "running" ? "模型正在生成中…" : "（无字符画内容）")) + "</pre>";
       }
     } else if (j.prompt_kind === "svg") {
       tabButtons = tabDef("preview", "动画 / 矢量预览") + tabDef("code", "提取的代码") + tabDef("raw", "完整原始回复");
@@ -890,10 +897,12 @@
       '<div class="it-detail-grid"><div class="it-viewer-col">' +
       '<div class="it-tabs">' + tabButtons +
       '<span class="it-tab-spacer"></span>' +
-      (j.prompt_kind === "ascii" && state.detailTab === "preview"
+      (j.prompt_kind === "ascii" && state.detailTab === "ascii_text"
         ? '<button type="button" class="it-btn it-btn-xs" data-ascii-zoom="-1" title="缩小字号">A-</button>' +
           '<button type="button" class="it-btn it-btn-xs" data-ascii-zoom="1" title="放大字号">A+</button>' +
           '<button type="button" class="it-btn it-btn-xs" data-ascii-fit="1" title="自动缩放以完整显示当前宽度">适应</button>' : "") +
+      (j.prompt_kind === "ascii" && state.detailTab === "preview" && state.asciiMode === "pixels" && (j.output || "").length
+        ? '<button type="button" class="it-btn it-btn-xs" data-save-ascii-png="1" title="将像素字符画保存为 PNG 图片">保存 PNG</button>' : "") +
       (j.status !== "running" && j.status !== "queued"
         ? '<button type="button" class="it-btn it-btn-xs" data-copy-output="1">复制全文</button>' : "") +
       (j.prompt_kind === "svg" && j.status !== "running" && state.detailTab === "preview"
@@ -927,10 +936,92 @@
       (state.reviewRating ? '<button type="button" class="it-btn it-btn-sm" data-clear-rating="1">清除评级</button>' : "") +
       '<button type="button" class="it-btn it-btn-sm" data-rerun-job="' + esc(j.id) + '">再测一次</button>' +
       "</div></div></div></div>";
+
+    if (j.prompt_kind === 'ascii') scheduleAsciiRender();
   }
 
   function metric(label, value) {
     return '<div class="it-metric-card"><span>' + esc(label) + "</span><strong>" + esc(value) + "</strong></div>";
+  }
+
+  function isBlockArt(art) {
+    if (!art) return false;
+    var blocks = (art.match(/[█■▓▉▊▋▌▍▎▏▇▆▅▄▃▂▁]/g) || []).length;
+    return blocks >= 20;
+  }
+
+  function scheduleAsciiRender() {
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        if (el["it-detail-dialog"].open && document.getElementById("it-ascii-canvas")) {
+          drawAsciiCanvas();
+        } else if (el["it-detail-dialog"].open && state.detailTab === "ascii_text" && document.getElementById("it-ascii-viewer")) {
+          autoFitAsciiPre(false);
+        }
+      });
+    });
+  }
+
+  function drawAsciiCanvas() {
+    var cv = document.getElementById("it-ascii-canvas");
+    if (!cv || !state.detailJob) return;
+    var art = extractAsciiArt(state.detailJob.output || "").replace(/\n+$/, "");
+    if (!art) return;
+    var lines = art.split("\n");
+    var rows = lines.length;
+    var cols = 1;
+    lines = lines.map(function (ln) {
+      // Fullwidth space counts as 2 halfwidth columns for exact pixel grid; halfwidth space and blocks = 1.
+      var cells = [];
+      for (var i = 0; i < ln.length; i++) {
+        var ch = ln[i];
+        if (ch === "\u3000") { cells.push(" "); cells.push(" "); }
+        else if (ch === "\t") { cells.push(" ", " ", " "); }
+        else cells.push(ch === " " ? " " : ch);
+      }
+      cols = Math.max(cols, cells.length);
+      return cells;
+    });
+    var wrap = cv.parentElement;
+    var availW = Math.max(120, (wrap.clientWidth || (el["it-detail-dialog"].clientWidth || 360)) - 20);
+    var availH = Math.max(140, Math.min(window.innerHeight || 800, 520) - 40);
+    var cell = Math.min(availW / cols, availH / rows, 28);
+    cell = Math.max(1, cell);
+    var cssW = Math.round(cell * cols), cssH = Math.round(cell * rows);
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    cv.width = Math.round(cssW * dpr);
+    cv.height = Math.round(cssH * dpr);
+    cv.style.width = cssW + "px";
+    cv.style.height = cssH + "px";
+    var ctx = cv.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.fillStyle = "#111827";
+    var cw = cv.width / cols, ch = cv.height / rows;
+    for (var r = 0; r < rows; r++) {
+      var line = lines[r];
+      for (var c = 0; c < line.length; c++) {
+        if (line[c] !== " " && line[c] !== "\u00a0") {
+          // Slight overlap (+0.4px) eliminates anti-aliased hairline seams between adjacent blocks.
+          ctx.fillRect(Math.floor(c * cw), Math.floor(r * ch), Math.ceil(cw) + 0.4, Math.ceil(ch) + 0.4);
+        }
+      }
+    }
+  }
+
+  function autoFitAsciiPre(showMsg) {
+    var paneEl = document.getElementById("it-viewer-pane");
+    var preEl = document.getElementById("it-ascii-viewer");
+    if (!paneEl || !preEl) return;
+    preEl.style.fontSize = "14px";
+    var avail = Math.max(80, paneEl.clientWidth - 24);
+    var actual = preEl.scrollWidth || avail;
+    var size = Math.max(4, Math.min(22, +(14 * (avail / Math.max(1, actual))).toFixed(2)));
+    state.asciiFontSize = size;
+    preEl.style.fontSize = size + "px";
+    paneEl.scrollLeft = 0;
+    if (showMsg) showToast("已自适应到当前宽度（字号 " + size + "px）");
   }
 
   function extractCode(text) {
@@ -980,8 +1071,8 @@
       var pre = pane ? pane.querySelector("pre") : null;
       var atBottom = pre ? (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 80) : true;
       if (nj.status === "running" || nj.status === "queued") {
-        if (nj.prompt_kind === "ascii" && state.detailTab === "preview") {
-          renderDetailKeepScroll();
+        if (nj.prompt_kind === "ascii" && (state.detailTab === "preview" || state.detailTab === "ascii_text")) {
+          renderDetail();
         } else if (document.getElementById("it-answer-big")) {
           document.getElementById("it-answer-big").textContent = nj.output || "正在生成回复…";
         } else if (pre) {
@@ -1308,7 +1399,10 @@
     // Detail dialog internal actions.
     var tabBtn = e.target.closest("[data-detail-tab]");
     if (tabBtn) {
-      state.detailTab = tabBtn.getAttribute("data-detail-tab");
+      var tbKey = tabBtn.getAttribute("data-detail-tab");
+      state.detailTab = tbKey;
+      if (tbKey === "preview" && state.detailJob) state.asciiMode = isBlockArt(extractAsciiArt(state.detailJob.output || "")) ? "pixels" : "text";
+      if (tbKey === "ascii_text") state.asciiMode = "text";
       renderDetail();
       return;
     }
@@ -1346,14 +1440,19 @@
     }
     var fitBtn = e.target.closest("[data-ascii-fit]");
     if (fitBtn) {
-      var paneEl = document.getElementById("it-viewer-pane");
-      var preEl = document.getElementById("it-ascii-viewer");
-      if (paneEl && preEl) {
-        var avail = Math.max(80, paneEl.clientWidth - 20);
-        var actual = preEl.scrollWidth || preEl.clientWidth || avail;
-        state.asciiFontSize = Math.max(5, Math.min(26, +(state.asciiFontSize * (avail / Math.max(1, actual))).toFixed(1)));
-        preEl.style.fontSize = state.asciiFontSize + "px";
-        preEl.parentElement.scrollLeft = 0;
+      autoFitAsciiPre(true);
+      return;
+    }
+    if (e.target.closest("[data-save-ascii-png]")) {
+      var cvSave = document.getElementById("it-ascii-canvas");
+      if (cvSave) {
+        var link = document.createElement("a");
+        link.href = cvSave.toDataURL("image/png");
+        link.download = "ascii-art-" + (state.detailJob ? state.detailJob.requested_model : "export") + ".png";
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(function () { if (link.parentNode) document.body.removeChild(link); }, 300);
+        showToast("已导出 PNG 图片");
       }
       return;
     }
@@ -1493,6 +1592,10 @@
     document.body.appendChild(a);
     a.click();
     setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
+  });
+
+  window.addEventListener("resize", function () {
+    if (el["it-detail-dialog"].open && document.getElementById("it-ascii-canvas")) drawAsciiCanvas();
   });
 
   el["it-detail-dialog"].addEventListener("close", function () {
