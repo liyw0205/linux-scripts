@@ -37,6 +37,7 @@ from runner import (
     analyze_result,
     preview_document,
     run_upstream_test,
+    UA_PRESETS,
 )
 
 ROOT = Path(os.environ.get("SUB2API_INTEL_DIR", "/root/sub2api-manual/intel-test"))
@@ -148,6 +149,20 @@ def init_storage() -> None:
         conn = _connect()
         try:
             conn.executescript(SCHEMA)
+            def ensure_cols(table: str, specs: list[tuple[str, str]]) -> None:
+                existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                for col_name, col_def in specs:
+                    if col_name not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+            ensure_cols("jobs", [
+                ("ua_preset", "TEXT NOT NULL DEFAULT 'auto'"),
+                ("ua_custom", "TEXT NOT NULL DEFAULT ''"),
+                ("resolved_ua", "TEXT NOT NULL DEFAULT ''"),
+            ])
+            ensure_cols("schedules", [
+                ("ua_preset", "TEXT NOT NULL DEFAULT 'auto'"),
+                ("ua_custom", "TEXT NOT NULL DEFAULT ''"),
+            ])
             # Recover jobs interrupted by a service restart.
             now = time.time()
             stale = conn.execute(
@@ -231,6 +246,8 @@ def row_to_job(row: sqlite3.Row, include_output: bool = False) -> dict:
                 d["ttft_ms"] = live_meta["ttft_ms"]
             if live_meta.get("resolved_api_type"):
                 d["resolved_api_type"] = live_meta["resolved_api_type"]
+            if live_meta.get("resolved_ua"):
+                d["resolved_ua"] = live_meta["resolved_ua"]
             d["tool_called"] = bool(live_meta.get("tool_called")) or d["tool_called"]
     else:
         d["output_excerpt"] = out[:280]
@@ -293,6 +310,32 @@ def pg_json_rows(sql_body: str, timeout: int = 20) -> list[dict]:
 
 
 ACCOUNTS_CACHE: list = []
+
+
+
+CODEX_VERSION_CACHE: list = [0.0, "0.180.0"]
+
+
+def get_codex_version() -> str:
+    now = time.monotonic()
+    with CACHE_LOCK:
+        if CODEX_VERSION_CACHE[0] > now:
+            return CODEX_VERSION_CACHE[1]
+    ver = "0.180.0"
+    try:
+        rows = pg_json_rows(
+            "SELECT row_to_json(t)::text FROM (SELECT key, value FROM settings WHERE key IN "
+            "('openai_codex_client_version', 'openai_codex_client_version_synced')) t"
+        )
+        vals = {r["key"]: str(r["value"]).strip().strip('"') for r in rows}
+        cand = vals.get("openai_codex_client_version") or vals.get("openai_codex_client_version_synced") or ""
+        if re.fullmatch(r"\d+\.\d+\.\d+", cand):
+            ver = cand
+    except Exception:
+        pass
+    with CACHE_LOCK:
+        CODEX_VERSION_CACHE[:] = [now + 300, ver]
+    return ver
 
 
 def fetch_accounts_raw() -> list[dict]:
@@ -378,6 +421,8 @@ def enqueue_job(
     apply_mapping: bool,
     source: str = "manual",
     schedule_id: int | None = None,
+    ua_preset: str = "auto",
+    ua_custom: str = "",
 ) -> dict:
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
@@ -385,15 +430,16 @@ def enqueue_job(
     with DB_LOCK:
         conn = _connect()
         try:
+            up = ua_preset if ua_preset in UA_PRESETS else "auto"
             conn.execute(
                 "INSERT INTO jobs (id, channel_id, channel_name, platform, account_status, schedulable, "
                 "requested_model, api_type, prompt_preset, prompt_kind, prompt, max_tokens, apply_mapping, "
-                "source, schedule_id, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?)",
+                "source, schedule_id, status, created_at, ua_preset, ua_custom) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
                 (
                     job_id, int(account["id"]), str(account.get("name") or ""), str(account.get("platform") or ""),
                     str(account.get("status") or ""), 1 if account.get("schedulable") else 0,
                     model, api_type, prompt_preset if prompt_preset in PRESETS else "custom", preset["kind"],
-                    prompt, max_tokens, 1 if apply_mapping else 0, source, schedule_id, now,
+                    prompt, max_tokens, 0, source, schedule_id, now, up, (ua_custom or "")[:512],
                 ),
             )
             conn.commit()
@@ -422,6 +468,8 @@ def _run_worker_job(job_id: str) -> None:
 
     row = rows[0]
     account = fetch_account_raw(int(row["channel_id"]))
+    if account:
+        account["_codex_version"] = get_codex_version()
     if not account:
         err = "该渠道（账号）已不存在或已被删除"
         db_execute("UPDATE jobs SET status='failed', error=?, finished_at=? WHERE id=?", (err, time.time(), job_id))
@@ -436,8 +484,8 @@ def _run_worker_job(job_id: str) -> None:
         if now_m - last_db_flush[0] >= 1.5:
             last_db_flush[0] = now_m
             db_execute(
-                "UPDATE jobs SET output=?, reasoning=?, ttft_ms=COALESCE(?, ttft_ms), resolved_api_type=? WHERE id=?",
-                (text, reasoning[:50000], meta.get("ttft_ms"), meta.get("resolved_api_type") or "", job_id),
+                "UPDATE jobs SET output=?, reasoning=?, ttft_ms=COALESCE(?, ttft_ms), resolved_api_type=?, resolved_ua=COALESCE(NULLIF(?, ''), resolved_ua) WHERE id=?",
+                (text, reasoning[:50000], meta.get("ttft_ms"), meta.get("resolved_api_type") or "", meta.get("resolved_ua") or "", job_id),
             )
 
     LIVE[job_id] = {"output": "", "reasoning": "", "meta": {}, "ts": time.time()}
@@ -452,6 +500,8 @@ def _run_worker_job(job_id: str) -> None:
             on_progress=on_progress,
             timeout_seconds=int(os.environ.get("SUB2API_INTEL_TIMEOUT", "360")),
             idle_timeout_seconds=45,
+            ua_preset=row["ua_preset"] or "auto",
+            ua_custom=row["ua_custom"] or "",
         )
         meta = {
             "status": "completed",
@@ -462,12 +512,12 @@ def _run_worker_job(job_id: str) -> None:
         verdict = analyze_result(row["prompt_kind"], result["output"], result["reasoning"], meta)
         db_execute(
             "UPDATE jobs SET status='completed', output=?, reasoning=?, http_status=?, ttft_ms=?, duration_ms=?, "
-            "usage_json=?, verdict_json=?, tool_called=?, upstream_model=?, resolved_api_type=?, finished_at=? WHERE id=?",
+            "usage_json=?, verdict_json=?, tool_called=?, upstream_model=?, resolved_api_type=?, resolved_ua=?, finished_at=? WHERE id=?",
             (
                 result["output"], result["reasoning"][:100000], result["http_status"], result["ttft_ms"],
                 result["duration_ms"], json.dumps(result["usage"]), json.dumps(verdict, ensure_ascii=False),
                 1 if result.get("tool_called") else 0, result["upstream_model"],
-                result["resolved_api_type"], time.time(), job_id,
+                result["resolved_api_type"], result.get("resolved_ua", ""), time.time(), job_id,
             ),
         )
     except TestCancelled:
@@ -1009,6 +1059,8 @@ class Handler(BaseHTTPRequestHandler):
             "stats": stats,
             "presets": PRESETS,
             "api_types": API_TYPES,
+            "ua_presets": UA_PRESETS,
+            "codex_version": get_codex_version(),
         })
 
     def _public_base_href(self, raw_request_path: str) -> str:
@@ -1184,18 +1236,21 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             raise ValueError("max_tokens 必须是整数")
         max_tokens = max(64, min(32768, max_tokens))
-        apply_mapping = False  # 降智测试不使用模型映射
-
         accounts = {int(a["id"]): a for a in fetch_accounts_raw() if int(a["id"]) in channel_ids}
         missing = [cid for cid in channel_ids if cid not in accounts]
         if missing:
             raise ValueError(f"渠道不存在或已删除：{missing}")
 
+        ua_preset = str(body.get("ua_preset") or "auto")
+        if ua_preset not in UA_PRESETS:
+            ua_preset = "auto"
+        ua_custom = str(body.get("ua_custom") or "")[:512]
         created = []
         for cid in channel_ids:
             created.append(enqueue_job(
                 account=accounts[cid], model=model, api_type=api_type, prompt_preset=prompt_preset,
-                prompt=prompt, max_tokens=max_tokens, apply_mapping=apply_mapping,
+                prompt=prompt, max_tokens=max_tokens, apply_mapping=False,
+                ua_preset=ua_preset, ua_custom=ua_custom,
             ))
         send_json(self, 200, {"jobs": created, "count": len(created)})
 
@@ -1262,19 +1317,27 @@ class Handler(BaseHTTPRequestHandler):
                 send_json(self, 404, {"message": "定时计划不存在"})
                 return
             next_run = now + interval_minutes * 60 if enabled else float(old[0]["next_run_at"])
+            ua_preset_s = str(body.get("ua_preset") or "auto")
+            if ua_preset_s not in UA_PRESETS:
+                ua_preset_s = "auto"
+            ua_custom_s = str(body.get("ua_custom") or "")[:512]
             db_execute(
                 "UPDATE schedules SET channel_id=?, enabled=?, interval_minutes=?, model=?, api_type=?, prompt_preset=?, "
-                "custom_prompt=?, max_tokens=?, next_run_at=?, updated_at=? WHERE id=?",
-                (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, next_run, now, sid),
+                "custom_prompt=?, max_tokens=?, next_run_at=?, updated_at=?, ua_preset=?, ua_custom=? WHERE id=?",
+                (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, next_run, now, ua_preset_s, ua_custom_s, sid),
             )
         else:
             with DB_LOCK:
                 conn = _connect()
                 try:
+                    ua_preset_s = str(body.get("ua_preset") or "auto")
+                    if ua_preset_s not in UA_PRESETS:
+                        ua_preset_s = "auto"
+                    ua_custom_s = str(body.get("ua_custom") or "")[:512]
                     cur = conn.execute(
                         "INSERT INTO schedules (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, "
-                        "custom_prompt, max_tokens, next_run_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, now + interval_minutes * 60, now, now),
+                        "custom_prompt, max_tokens, next_run_at, created_at, updated_at, ua_preset, ua_custom) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, now + interval_minutes * 60, now, now, ua_preset_s, ua_custom_s),
                     )
                     conn.commit()
                     sid = int(cur.lastrowid)
@@ -1294,7 +1357,7 @@ class Handler(BaseHTTPRequestHandler):
         prompt, preset_id, _ = compute_prompt_for(sched["prompt_preset"], sched["custom_prompt"])
         job = enqueue_job(
             account=account, model=sched["model"], api_type=sched["api_type"], prompt_preset=preset_id,
-            prompt=prompt, max_tokens=int(sched["max_tokens"]), apply_mapping=True,
+            prompt=prompt, max_tokens=int(sched["max_tokens"]), apply_mapping=False, ua_preset=sched["ua_preset"] or "auto", ua_custom=sched["ua_custom"] or "",
             source="schedule", schedule_id=sid,
         )
         now = time.time()

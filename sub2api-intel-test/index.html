@@ -94,11 +94,29 @@
           </div>
 
           <div class="it-field">
+            <label class="it-label" for="it-ua-select">客户端标识（User-Agent）</label>
+            <select class="it-select" id="it-ua-select">
+              <option value="auto" selected>自动（按接口匹配官方客户端 UA）</option>
+              <option value="codex_cli">Codex CLI（OpenAI 编程客户端身份）</option>
+              <option value="codex_vscode">Codex IDE 插件（编辑器插件身份）</option>
+              <option value="claude_code">Claude Code（Claude 编程客户端身份）</option>
+              <option value="gemini_cli">Gemini CLI</option>
+              <option value="browser">通用浏览器（Chrome）</option>
+              <option value="custom">自定义 User-Agent</option>
+            </select>
+            <input type="text" class="it-input it-mono it-ua-custom" id="it-ua-custom-input" placeholder="输入自定义 User-Agent，如 codex_cli_rs/0.180.0 (Ubuntu 22.4.0; x86_64)" hidden>
+            <div class="it-ua-preview" id="it-ua-preview" title="实际发送的 User-Agent"></div>
+          </div>
+
+          <div class="it-field">
             <label class="it-label" for="it-preset-select">4. 测试提示词</label>
             <select class="it-select" id="it-preset-select">
               <option value="ascii_pet">内置：字符画「宠物」（禁联网/禁工具）</option>
               <option value="pelican_svg">内置：鹈鹕骑自行车 SVG 2D 动画（热门降智题）</option>
               <option value="pelican_classic">内置：Generate an SVG of a pelican riding a bicycle（原版）</option>
+              <option value="ciallo">热梗测试：ciallo（测接暗号颜文字）</option>
+              <option value="dingdong">热梗测试：叮咚鸡（测「大狗叫」接梗）</option>
+              <option value="candy">推理测试：糖果配对题（标准答案 21）</option>
               <option value="custom">自定义提示词</option>
             </select>
             <p class="it-hint" id="it-preset-hint"></p>
@@ -240,6 +258,17 @@
           </select>
         </div>
         <div class="it-field">
+          <label class="it-label" for="it-sched-ua">客户端 UA</label>
+          <select class="it-select" id="it-sched-ua">
+            <option value="auto">自动（跟随接口匹配）</option>
+            <option value="codex_cli">Codex CLI</option>
+            <option value="codex_vscode">Codex IDE 插件</option>
+            <option value="claude_code">Claude Code</option>
+            <option value="gemini_cli">Gemini CLI</option>
+            <option value="browser">通用浏览器</option>
+          </select>
+        </div>
+        <div class="it-field">
           <label class="it-label">执行频率</label>
           <div class="it-interval-row">
             <span>每</span>
@@ -257,6 +286,9 @@
             <option value="pelican_svg">鹈鹕骑自行车 SVG 2D 动画</option>
             <option value="ascii_pet">字符画「宠物」（禁联网/禁工具）</option>
             <option value="pelican_classic">鹈鹕骑车经典静态 SVG 提示词</option>
+            <option value="ciallo">热梗测试：ciallo</option>
+            <option value="dingdong">热梗测试：叮咚鸡</option>
+            <option value="candy">推理测试：糖果配对题（答案 21）</option>
             <option value="custom">自定义提示词</option>
           </select>
         </div>

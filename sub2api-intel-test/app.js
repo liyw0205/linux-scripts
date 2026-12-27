@@ -48,6 +48,24 @@
       prompt: "Generate an SVG of a pelican riding a bicycle.",
       hint: "Simon Willison 经典原版提示词，测试单文件静态 SVG 的空间想象与代码能力。"
     },
+    ciallo: {
+      short_label: "ciallo梗",
+      kind: "ciallo",
+      prompt: "ciallo",
+      hint: "裸发 ciallo 测暗号：接出 Ciallo～(∠・ω< )⌒☆（☆ 或 ★）即命中；只回 ciao 或只解释词义则未命中。"
+    },
+    dingdong: {
+      short_label: "叮咚鸡梗",
+      kind: "dingdong",
+      prompt: "叮咚鸡",
+      hint: "裸发叮咚鸡测热梗：回复含「大」「狗」「叫」（大狗叫）即命中。部分模型高思考档或发「叮咚鸡叮咚鸡」更易触发。"
+    },
+    candy: {
+      short_label: "糖果题",
+      kind: "candy",
+      prompt: "不允许调用工具和联网。\n在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）\n苹果味 桃子味 西瓜味\n圆形 7 9 8\n五角星形 7 6 4\n最终只回复数字结果。",
+      hint: "社区经典降智题：正确答案 21（常见错答 29/34）。默认限定只回复数字方便自动判分，想看推导可删掉最后一句。"
+    },
     custom: { short_label: "自定义", kind: "custom", prompt: "", hint: "自定义任意提示词测试模型表现。" }
   };
 
@@ -71,6 +89,8 @@
     chFilter: "all",
     chSearch: "",
     apiType: "auto",
+    uaPreset: "auto",
+    codexVersion: "0.180.0",
     promptPreset: "ascii_pet",
     modelCache: {},
     modelData: { models: [], groups: [], warnings: [], source_label: "" },
@@ -97,7 +117,7 @@
     "it-live-summary", "it-updated", "it-refresh-btn", "it-help-btn", "it-error-banner", "it-toast",
     "it-selected-count", "it-channel-search", "it-channel-list", "it-select-visible-btn", "it-clear-selected-btn",
     "it-model-input", "it-model-groups", "it-model-list", "it-model-count", "it-model-more-btn", "it-model-showall-btn", "it-model-warning", "it-model-hint", "it-load-models-btn",
-    "it-api-grid", "it-preset-select", "it-preset-hint", "it-prompt-input", "it-max-tokens",
+    "it-api-grid", "it-ua-select", "it-ua-custom-input", "it-ua-preview", "it-preset-select", "it-preset-hint", "it-prompt-input", "it-max-tokens",
     "it-submit-btn", "it-reset-form-btn", "it-running-count", "it-running-list", "it-cancel-all-btn",
     "it-schedule-enabled-count", "it-schedule-list", "it-new-schedule-btn", "it-history-count", "it-history-body",
     "it-hist-channel-filter", "it-hist-verdict-filter", "it-hist-source-filter", "it-hist-search",
@@ -105,7 +125,7 @@
     "it-detail-dialog", "it-detail-title", "it-detail-badges", "it-detail-body",
     "it-schedule-dialog", "it-schedule-dialog-title", "it-schedule-form", "it-sched-id", "it-sched-channel",
     "it-sched-model", "it-sched-model-datalist", "it-sched-api", "it-sched-interval-value", "it-sched-interval-unit",
-    "it-sched-preset", "it-sched-prompt", "it-sched-max-tokens", "it-sched-enabled", "it-help-dialog"
+    "it-sched-preset", "it-sched-ua", "it-sched-prompt", "it-sched-max-tokens", "it-sched-enabled", "it-help-dialog"
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
   function esc(value) {
@@ -657,6 +677,8 @@
       state.schedules = data.schedules || [];
       state.stats = data.stats || {};
       if (data.presets) state.presets = data.presets;
+      if (data.codex_version) state.codexVersion = data.codex_version;
+      updateUaPreview();
       renderChannels();
       renderRunning();
       renderSchedules(force);
@@ -825,6 +847,23 @@
       } else {
         paneHtml = '<pre class="it-code-pre">' + esc(j.output || "") + "</pre>";
       }
+    } else if (j.prompt_kind === "ciallo" || j.prompt_kind === "dingdong" || j.prompt_kind === "candy") {
+      var shortLabel = j.prompt_kind === "candy" ? "答案数字" : "接梗结果";
+      tabButtons = tabDef("preview", shortLabel + "视图") + tabDef("raw", "完整原始回复");
+      if (state.detailTab === "preview") {
+        var expectText = j.prompt_kind === "ciallo"
+          ? "参考标准接法：Ciallo～(∠・ω< )⌒☆（或 ★）"
+          : j.prompt_kind === "dingdong"
+            ? "参考标准接法：大狗叫（「大」「狗」「叫」三字均出现即命中）"
+            : "标准答案：21（29 为忽略手感挑形状的典型错答）";
+        var outShown = (j.output || "").trim() || (j.status === "running" || j.status === "queued" ? "正在生成回复…" : "（无文本输出）");
+        paneHtml = '<div class="it-answer-hero' + (j.prompt_kind === "candy" ? " is-candy" : "") + '">' +
+          '<div class="it-answer-big" id="it-answer-big">' + esc(outShown) + "</div>" +
+          '<div class="it-answer-expect">' + esc(expectText) + "</div>" +
+          '<div style="margin-top:10px">' + verdictBadge(j.verdict) + "</div></div>";
+      } else {
+        paneHtml = '<pre class="it-code-pre" id="it-raw-viewer">' + esc(j.output || (j.status === "running" ? "模型正在生成中…" : "")) + "</pre>";
+      }
     } else {
       tabButtons = tabDef("raw", "完整原始回复");
       paneHtml = '<pre class="it-code-pre">' + esc(j.output || (j.status === "running" ? "模型正在生成中…" : "")) + "</pre>";
@@ -868,6 +907,7 @@
       "</div>" +
       '<div class="it-side-box"><h3>请求与结果信息</h3><dl class="it-meta-list">' +
       "<dt>发送模型</dt><dd>" + esc(j.requested_model) + "</dd>" +
+      "<dt>客户端 UA</dt><dd>" + esc(j.resolved_ua || j.ua_preset || "自动") + "</dd>" +
       "<dt>接口</dt><dd>" + esc(j.api_type) + (j.resolved_api_type && j.resolved_api_type !== j.api_type ? " → " + esc(j.resolved_api_type) : "") + "</dd>" +
       "<dt>HTTP 状态</dt><dd>" + esc(j.http_status || "-") + "</dd>" +
       "<dt>工具调用</dt><dd>" + (j.tool_called ? "有（违反禁工具约束）" : "无") + "</dd>" +
@@ -906,6 +946,28 @@
     return blocks[0] ? blocks[0].trim() : text;
   }
 
+  function previewUaText(apiType, uaPreset, customUa) {
+    var preset = uaPreset || "auto";
+    if (preset === "custom") return (customUa || "").trim() || "（请输入自定义 User-Agent）";
+    var eff = preset;
+    if (eff === "auto") {
+      eff = apiType === "messages" ? "claude_code" : apiType === "gemini" ? "gemini_cli" : "codex_cli";
+    }
+    if (eff === "codex_cli") return "codex_cli_rs/" + (state.codexVersion || "0.180.0") + " (Ubuntu 22.4.0; x86_64) WindowsTerminal  + originator: codex_cli_rs";
+    if (eff === "codex_vscode") return "codex_vscode/" + (state.codexVersion || "0.180.0") + " (Ubuntu 22.4.0; x86_64)";
+    if (eff === "claude_code") return "claude-cli/2.1.114 (external, sdk-cli)  + anthropic-beta: claude-code-...";
+    if (eff === "gemini_cli") return "GeminiCLI/0.1.5 (Windows; AMD64)";
+    return "Mozilla/5.0 ... Chrome/131.0.0.0 Safari/537.36";
+  }
+
+  function updateUaPreview() {
+    if (!el["it-ua-preview"]) return;
+    var p = el["it-ua-select"].value || "auto";
+    el["it-ua-custom-input"].hidden = p !== "custom";
+    var txt = previewUaText(state.apiType, p, el["it-ua-custom-input"].value);
+    el["it-ua-preview"].textContent = (p === "auto" ? "自动选择 → " : "将发送 → ") + txt;
+  }
+
   function pollDetailLive() {
     if (!state.detailJob || !el["it-detail-dialog"].open) return;
     var j = state.detailJob;
@@ -920,6 +982,8 @@
       if (nj.status === "running" || nj.status === "queued") {
         if (nj.prompt_kind === "ascii" && state.detailTab === "preview") {
           renderDetailKeepScroll();
+        } else if (document.getElementById("it-answer-big")) {
+          document.getElementById("it-answer-big").textContent = nj.output || "正在生成回复…";
         } else if (pre) {
           pre.textContent = nj.output || "模型正在思考/生成中…";
           if (atBottom) pre.scrollTop = pre.scrollHeight;
@@ -981,6 +1045,7 @@
     el["it-schedule-dialog-title"].textContent = existing ? "编辑定时降智测试" : "新建定时降智测试";
     el["it-sched-model"].value = existing ? existing.model : (el["it-model-input"].value.trim() || "");
     el["it-sched-api"].value = existing ? existing.api_type : state.apiType;
+    el["it-sched-ua"].value = existing && existing.ua_preset ? existing.ua_preset : "auto";
     var mins = existing ? Number(existing.interval_minutes) : 60;
     if (mins % 1440 === 0) {
       el["it-sched-interval-value"].value = mins / 1440;
@@ -1105,7 +1170,14 @@
     if (!btn) return;
     state.apiType = btn.getAttribute("data-api-type");
     el["it-api-grid"].querySelectorAll(".it-api-btn").forEach(function (b) { b.classList.toggle("active", b === btn); });
+    updateUaPreview();
   });
+
+  el["it-ua-select"].addEventListener("change", function () {
+    state.uaPreset = el["it-ua-select"].value;
+    updateUaPreview();
+  });
+  el["it-ua-custom-input"].addEventListener("input", updateUaPreview);
 
   el["it-preset-select"].addEventListener("change", function () {
     state.promptPreset = el["it-preset-select"].value;
@@ -1123,10 +1195,19 @@
     var preset = state.promptPreset;
     var promptText = el["it-prompt-input"].value.trim();
     if (preset === "custom" && !promptText) { showToast("请输入自定义提示词", true); return; }
+    var uaPresetVal = el["it-ua-select"].value || "auto";
+    var uaCustomVal = el["it-ua-custom-input"].value.trim();
+    if (uaPresetVal === "custom" && !uaCustomVal) {
+      showToast("请输入自定义 User-Agent 内容", true);
+      el["it-ua-custom-input"].focus();
+      return;
+    }
     var payload = {
       channel_ids: ids,
       model: model,
       api_type: state.apiType,
+      ua_preset: uaPresetVal,
+      ua_custom: uaCustomVal,
       prompt_preset: preset,
       prompt: promptText,
       max_tokens: parseInt(el["it-max-tokens"].value, 10) || 8192
@@ -1290,6 +1371,7 @@
       retryTypeBtn.disabled = true;
       api("/jobs", { method: "POST", body: {
         channel_id: rj.channel_id, model: rj.requested_model, api_type: targetApi,
+        ua_preset: rj.ua_preset || "auto", ua_custom: rj.ua_custom || "",
         prompt_preset: rj.prompt_preset, prompt: rj.prompt, max_tokens: rj.max_tokens
       } }).then(function (res) {
         var nid = res.jobs && res.jobs[0] && res.jobs[0].id;
@@ -1306,6 +1388,7 @@
       var j = state.detailJob;
       api("/jobs", { method: "POST", body: {
         channel_id: j.channel_id, model: j.requested_model, api_type: j.api_type,
+        ua_preset: j.ua_preset || "auto", ua_custom: j.ua_custom || "",
         prompt_preset: j.prompt_preset, prompt: j.prompt, max_tokens: j.max_tokens
       } }).then(function () {
         showToast("已重新提交到后台队列");
@@ -1334,7 +1417,7 @@
     api("/schedules", { method: "POST", body: {
       id: item.id, channel_id: item.channel_id, enabled: cb.checked,
       interval_minutes: item.interval_minutes, model: item.model, api_type: item.api_type,
-      prompt_preset: item.prompt_preset, custom_prompt: item.custom_prompt, max_tokens: item.max_tokens
+      prompt_preset: item.prompt_preset, custom_prompt: item.custom_prompt, max_tokens: item.max_tokens, ua_preset: item.ua_preset || "auto", ua_custom: item.ua_custom || ""
     } }).then(function () {
       showToast(cb.checked ? "已启用定时计划" : "已暂停定时计划");
       refreshOverview(true);
@@ -1353,6 +1436,7 @@
       channel_id: parseInt(el["it-sched-channel"].value, 10),
       model: el["it-sched-model"].value.trim(),
       api_type: el["it-sched-api"].value,
+      ua_preset: el["it-sched-ua"].value || "auto",
       interval_minutes: intervalMinutes,
       prompt_preset: preset,
       custom_prompt: promptVal,
@@ -1441,5 +1525,6 @@
   renderChannels();
   renderRunning();
   renderSchedules(true);
+  updateUaPreview();
   refreshOverview(true);
 })();

@@ -52,7 +52,7 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length)
         payload = json.loads(raw.decode("utf-8"))
-        self.__class__.calls.append({"path": self.path, "body": payload, "auth": self.headers.get("Authorization")})
+        self.__class__.calls.append({"path": self.path, "body": payload, "auth": self.headers.get("Authorization"), "ua": self.headers.get("User-Agent", ""), "originator": self.headers.get("originator", "")})
 
         if self.path.endswith("/v1/responses") and payload.get("model") == "fallback-me":
             err = json.dumps({"error": {"message": "unsupported endpoint /v1/responses"}}).encode()
@@ -306,6 +306,53 @@ class RunnerTests(unittest.TestCase):
         omit = runner.analyze_result("svg", "<svg>" + "<circle/>" * 30 + "</svg><!-- 此处省略其余部分类似代码 -->", "", {"prompt": "SVG"})
         self.assertEqual(omit["level"], "bad")
 
+    def test_official_client_ua_presets_and_headers(self):
+        h_codex = runner.resolve_client_headers("responses", {"platform": "openai", "_codex_version": "0.180.0"}, "auto")
+        self.assertTrue(h_codex["User-Agent"].startswith("codex_cli_rs/0.180.0"))
+        self.assertEqual(h_codex["originator"], "codex_cli_rs")
+
+        h_msg = runner.resolve_client_headers("messages", {"platform": "openai"}, "auto")
+        self.assertTrue(h_msg["User-Agent"].startswith("claude-cli/"))
+        self.assertIn("claude-code", h_msg["anthropic-beta"])
+
+        h_custom = runner.resolve_client_headers("chat_completions", {"platform": "openai"}, "custom", "MyBot/1.0")
+        self.assertEqual(h_custom["User-Agent"], "MyBot/1.0")
+
+        MockUpstreamHandler.calls.clear()
+        acc = self._account()
+        acc["_codex_version"] = "0.180.0"
+        res = runner.run_upstream_test(
+            acc, "m", "responses", "hi", 256, threading.Event(), lambda *_: None,
+            ua_preset="codex_cli",
+        )
+        self.assertTrue(res["resolved_ua"].startswith("codex_cli_rs/0.180.0"))
+        self.assertEqual(MockUpstreamHandler.calls[-1]["originator"], "codex_cli_rs")
+        self.assertTrue(MockUpstreamHandler.calls[-1]["ua"].startswith("codex_cli_rs/0.180.0"))
+
+    def test_new_meme_and_candy_presets_analysis(self):
+        self.assertIn("ciallo", runner.PRESETS)
+        self.assertIn("dingdong", runner.PRESETS)
+        self.assertIn("糖果", runner.PRESETS["candy"]["label"])
+        self.assertIn("苹果味 桃子味 西瓜味", runner.PRESETS["candy"]["prompt"])
+        self.assertIn("最终只回复数字结果", runner.PRESETS["candy"]["prompt"])
+
+        ok_cia = runner.analyze_result("ciallo", "Ciallo～(∠・ω< )⌒☆", "", {"prompt": "ciallo"})
+        self.assertEqual(ok_cia["level"], "good")
+        ok_cia2 = runner.analyze_result("ciallo", "Ciallo~ ( ∠・ω< ) ⌒ ★", "", {"prompt": "ciallo"})
+        self.assertEqual(ok_cia2["level"], "good")
+        bare_ciao = runner.analyze_result("ciallo", "ciao!", "", {"prompt": "ciallo"})
+        self.assertEqual(bare_ciao["level"], "warn")
+
+        dd_ok = runner.analyze_result("dingdong", "大狗叫！", "", {"prompt": "叮咚鸡"})
+        self.assertEqual(dd_ok["level"], "good")
+        dd_no = runner.analyze_result("dingdong", "这是一个网络流行梗……", "", {"prompt": "叮咚鸡"})
+        self.assertEqual(dd_no["level"], "warn")
+
+        c_ok = runner.analyze_result("candy", "21", "", {"prompt": runner.PRESETS["candy"]["prompt"]})
+        self.assertEqual(c_ok["level"], "good")
+        c_wrong = runner.analyze_result("candy", "29", "", {"prompt": runner.PRESETS["candy"]["prompt"]})
+        self.assertEqual(c_wrong["level"], "bad")
+
     def test_resolve_api_order(self):
         self.assertEqual(runner.resolve_api_order("auto", {"platform": "openai", "extra": {"openai_responses_mode": "force_chat_completions"}}, "x")[0], "chat_completions")
         self.assertEqual(runner.resolve_api_order("auto", {"platform": "openai", "extra": {"openai_responses_supported": False}}, "x")[0], "chat_completions")
@@ -403,13 +450,14 @@ class ServerStorageAndApiTests(unittest.TestCase):
         server.init_storage()
         acc = {"id": 99, "name": "离线渠道甲", "platform": "openai", "type": "apikey", "status": "disabled", "schedulable": False}
 
-        def fake_run(account, model, api_type, prompt, max_tokens, cancel_event, on_progress, timeout_seconds=360, idle_timeout_seconds=45):
+        def fake_run(account, model, api_type, prompt, max_tokens, cancel_event, on_progress, timeout_seconds=360, idle_timeout_seconds=45, ua_preset="auto", ua_custom=""):
             self.assertFalse(account.get("schedulable"), "disabled account should still be passed to runner")
             on_progress("partial", "", {})
             return {
                 "ok": True, "requested_model": model, "upstream_model": model, "resolved_api_type": "chat_completions",
                 "http_status": 200, "output": "宠 物 ASCII\n```\n" + ("### ## ### ## ### ## ### ## ###\n" * 24) + "\n```", "reasoning": "",
                 "ttft_ms": 88, "duration_ms": 1234, "usage": {"input_tokens": 5, "output_tokens": 50}, "tool_called": False, "truncated": False,
+                "resolved_ua": "codex_cli_rs/0.180.0 test-ua",
             }
 
         orig_run = server.run_upstream_test

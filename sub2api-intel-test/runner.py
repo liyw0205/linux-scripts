@@ -15,6 +15,7 @@ import re
 import socket
 import ssl
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -41,6 +42,27 @@ PRESETS: dict[str, dict[str, str]] = {
         "prompt": "Generate an SVG of a pelican riding a bicycle.",
         "hint": "Simon Willison 自 2024 年沿用的经典提示词，输出单张静态 SVG。",
     },
+    "ciallo": {
+        "label": "热梗接梗：ciallo",
+        "short_label": "ciallo梗",
+        "kind": "ciallo",
+        "prompt": "ciallo",
+        "hint": "裸发 ciallo 测暗号：接出 Ciallo～(∠・ω< )⌒☆（☆ 或 ★）即命中；只回 ciao 或只解释词义则未命中。",
+    },
+    "dingdong": {
+        "label": "热梗接梗：叮咚鸡（大狗叫）",
+        "short_label": "叮咚鸡梗",
+        "kind": "dingdong",
+        "prompt": "叮咚鸡",
+        "hint": "裸发叮咚鸡测热梗：回复含「大」「狗」「叫」（大狗叫）即命中。部分模型高思考档或发「叮咚鸡叮咚鸡」更易触发。",
+    },
+    "candy": {
+        "label": "逻辑推理：糖果配对题（标准答案 21）",
+        "short_label": "糖果题",
+        "kind": "candy",
+        "prompt": '不允许调用工具和联网。\n在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）\n苹果味 桃子味 西瓜味\n圆形 7 9 8\n五角星形 7 6 4\n最终只回复数字结果。',
+        "hint": "社区经典降智题：正确答案 21（常见错答 29/34）。默认限定只回复数字方便自动判分，想看推导可删掉最后一句。",
+    },
     "custom": {
         "label": "自定义提示词",
         "short_label": "自定义",
@@ -56,6 +78,67 @@ API_TYPES = {
     "responses": {"label": "Responses", "path": "/v1/responses"},
     "messages": {"label": "Message", "path": "/v1/messages"},
 }
+
+
+
+UA_PRESETS: dict[str, dict[str, str]] = {
+    "auto": {"label": "自动（按接口匹配官方客户端）", "short_label": "自动"},
+    "codex_cli": {"label": "Codex CLI（OpenAI 编程客户端）", "short_label": "Codex CLI"},
+    "codex_vscode": {"label": "Codex IDE 插件", "short_label": "Codex IDE"},
+    "claude_code": {"label": "Claude Code（Claude 编程客户端）", "short_label": "Claude Code"},
+    "gemini_cli": {"label": "Gemini CLI", "short_label": "Gemini CLI"},
+    "browser": {"label": "通用浏览器（Chrome）", "short_label": "浏览器"},
+    "custom": {"label": "自定义 User-Agent", "short_label": "自定义"},
+}
+
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def resolve_client_headers(
+    api_type: str,
+    account: dict[str, Any],
+    ua_preset: str = "auto",
+    ua_custom: str = "",
+) -> dict[str, str]:
+    """Return HTTP headers for the selected official client identity (fixes 403 client-only checks)."""
+    preset = (ua_preset or "auto").strip()
+    custom = (ua_custom or "").strip()
+    if preset == "custom" and custom:
+        return {"User-Agent": custom}
+    if preset not in UA_PRESETS or preset in ("auto", "custom"):
+        preset = "auto"
+
+    if preset == "auto":
+        platform = str(account.get("platform") or "openai").lower()
+        if api_type == "messages" or platform == "anthropic":
+            preset = "claude_code"
+        elif api_type == "gemini" or platform == "gemini":
+            preset = "gemini_cli"
+        else:
+            # OpenAI Responses and Chat upstreams commonly enforce official Codex client UA.
+            preset = "codex_cli"
+
+    ver = str(account.get("_codex_version") or "0.180.0").strip()
+    if preset == "codex_cli":
+        return {
+            "User-Agent": f"codex_cli_rs/{ver} (Ubuntu 22.4.0; x86_64) WindowsTerminal",
+            "originator": "codex_cli_rs",
+        }
+    if preset == "codex_vscode":
+        return {
+            "User-Agent": f"codex_vscode/{ver} (Ubuntu 22.4.0; x86_64)",
+            "originator": "codex_vscode",
+        }
+    if preset == "claude_code":
+        return {
+            "User-Agent": "claude-cli/2.1.114 (external, sdk-cli)",
+            "X-App": "cli",
+            "anthropic-version": "2023-06-01",
+            "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27",
+        }
+    if preset == "gemini_cli":
+        return {"User-Agent": "GeminiCLI/0.1.5 (Windows; AMD64)"}
+    return {"User-Agent": BROWSER_UA}
 
 
 class TestCancelled(Exception):
@@ -552,6 +635,8 @@ def run_upstream_test(
     on_progress: Callable[[str, str, dict[str, Any]], None],
     timeout_seconds: int = 300,
     idle_timeout_seconds: int = 45,
+    ua_preset: str = "auto",
+    ua_custom: str = "",
 ) -> dict[str, Any]:
     """Execute one test synchronously (called inside a worker thread)."""
     creds = account.get("credentials") if isinstance(account.get("credentials"), dict) else {}
@@ -590,6 +675,12 @@ def run_upstream_test(
             raise TestCancelled()
         payload, headers = _build_payload(attempt_type, upstream_model, prompt, max_tokens)
         token = _apply_auth_headers(attempt_type, account, creds, headers)
+        client_headers = resolve_client_headers(attempt_type, account, ua_preset, ua_custom)
+        headers.update(client_headers)
+        if "originator" in client_headers:
+            headers["session_id"] = uuid.uuid4().hex
+            headers["session-id"] = headers["session_id"]
+        effective_ua = client_headers.get("User-Agent", "")
         url = _endpoint_url(base_url, attempt_type, upstream_model, gemini_key=(token if attempt_type == "gemini" else ""))
 
         attempt_start = time.monotonic()
@@ -665,6 +756,7 @@ def run_upstream_test(
                         "ttft_ms": ttft_ms,
                         "resolved_api_type": attempt_type,
                         "tool_called": tool_called,
+                        "resolved_ua": effective_ua,
                     })
                 return False, done_ev
 
@@ -819,6 +911,7 @@ def run_upstream_test(
                 "ttft_ms": ttft_ms,
                 "resolved_api_type": attempt_type,
                 "tool_called": tool_called,
+                "resolved_ua": effective_ua,
             })
             if not full_text.strip() and full_reasoning.strip():
                 # Some models emit only reasoning before hitting token limit; report explicitly.
@@ -828,6 +921,7 @@ def run_upstream_test(
                 "requested_model": model,
                 "upstream_model": upstream_model,
                 "resolved_api_type": attempt_type,
+                "resolved_ua": effective_ua,
                 "endpoint_url": url,
                 "http_status": status,
                 "output": full_text,
@@ -1083,6 +1177,94 @@ def analyze_result(kind: str, text: str, reasoning: str, meta: dict[str, Any]) -
             "level": "good",
             "label": "结构完整（看预览）",
             "summary": "SVG/HTML 闭合且元素丰富；物种特征与骑乘关系请结合预览确认",
+            "flags": flags,
+            "metrics": metrics,
+        }
+
+    if kind == "ciallo":
+        compact = re.sub(r"\s+", "", text).lower()
+        hit = bool(re.search(r"ciallo[～~][(（]∠[・·･]ω<\s*[)）]⌒[☆★]", compact))
+        metrics["ciallo_hit"] = hit
+        if metrics["tool_called"]:
+            flags.append("调用了工具（接梗暗号测试应直接回复）")
+        if hit:
+            return {
+                "level": "good",
+                "label": "命中 Ciallo 暗号",
+                "summary": "接出了完整颜文字 Ciallo～(∠・ω< )⌒☆（符合正常暗号回复特征）",
+                "flags": flags,
+                "metrics": metrics,
+            }
+        is_bare_ciao = bool(re.fullmatch(r"ciao[!！。~～]*", stripped, re.I))
+        summary = "只回了 ciao，未带颜文字" if is_bare_ciao else "未回复完整颜文字 Ciallo～(∠・ω< )⌒☆"
+        return {
+            "level": "warn",
+            "label": "未命中 Ciallo 暗号",
+            "summary": summary + "（梗测试有随机性，建议结合其他题目交叉判断）",
+            "flags": flags,
+            "metrics": metrics,
+        }
+
+    if kind == "dingdong":
+        has_da = "大" in text
+        has_gou = "狗" in text
+        has_jiao = "叫" in text
+        contiguous = "大狗叫" in re.sub(r"\s+", "", text)
+        hit = has_da and has_gou and has_jiao
+        metrics.update({"has_da": has_da, "has_gou": has_gou, "has_jiao": has_jiao, "dingdong_hit": hit, "contiguous_dagoujiao": contiguous})
+        if metrics["tool_called"]:
+            flags.append("尝试调用工具联网查梗（梗测试一般应直接接梗）")
+        if hit:
+            return {
+                "level": "good",
+                "label": "接出「大狗叫」",
+                "summary": "回复同时包含「大」「狗」「叫」" + ("（连续「大狗叫」）" if contiguous else "") + "，接梗命中",
+                "flags": flags,
+                "metrics": metrics,
+            }
+        return {
+            "level": "warn",
+            "label": "未接出「大狗叫」",
+            "summary": "回复中缺少字：" + "、".join(w for w, ok in (("大", has_da), ("狗", has_gou), ("叫", has_jiao)) if not ok) + "（梗测试有随机性，仅供参考）",
+            "flags": flags or ["未同时包含「大」「狗」「叫」三个字（部分模型需更高思考档才能接上）"],
+            "metrics": metrics,
+        }
+
+    if kind == "candy":
+        found_nums = re.findall(r"-?\d+", text)
+        answer_val = None
+        if found_nums:
+            # With 只回复数字结果 output is usually just the number; otherwise prefer last boxed/final number.
+            boxed = re.findall(r"\\?boxed\{(-?\d+)\}", text)
+            if boxed:
+                answer_val = int(boxed[-1])
+            elif len(text.strip()) < 60:
+                answer_val = int(found_nums[-1])
+            else:
+                answer_val = int(found_nums[-1])
+        metrics["answer_number"] = answer_val
+        metrics["expected_answer"] = 21
+        if answer_val == 21:
+            return {
+                "level": "good",
+                "label": "答案正确（21）",
+                "summary": "回答数字为 21，与糖果题标准答案一致（不代表不降智的绝对证明，建议交叉验证）",
+                "flags": flags,
+                "metrics": metrics,
+            }
+        if answer_val is not None:
+            level = "bad" if answer_val in (29, 28, 34, 36, 26) else "warn"
+            return {
+                "level": level,
+                "label": f"答案错误（答 {answer_val}）",
+                "summary": f"糖果配对标准答案为 21，本次答 {answer_val}" + ("（29 是忽略手感选形状的典型降智错法）" if answer_val == 29 else ""),
+                "flags": flags,
+                "metrics": metrics,
+            }
+        return {
+            "level": "warn",
+            "label": "未识别到数字答案",
+            "summary": "未从回复中解析出答案数字，请人工核对（标准答案 21）",
             "flags": flags,
             "metrics": metrics,
         }
