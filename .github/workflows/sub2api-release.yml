@@ -1,0 +1,48 @@
+name: sub2api release
+
+on:
+  push:
+    tags:
+      - 'sub2api-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. sub2api-v1.0.1)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate shell scripts
+        run: |
+          bash scripts/validate.sh
+          bash scripts/test.sh
+
+      - name: Build release archives
+        run: |
+          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          bash scripts/package_sub2api_release.sh "$VERSION"
+
+      - name: Create / update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/* --clobber
+          else
+            gh release create "$VERSION" dist/* \
+              --title "Sub2API 管理脚本与页面资源 $VERSION" \
+              --notes-file .github/release-notes.md 2>/dev/null || \
+            gh release create "$VERSION" dist/* \
+              --title "Sub2API 管理脚本与页面资源 $VERSION" \
+              --notes "无 git 环境一键下载：curl -fsSL https://github.com/\$repo/releases/latest/download/sub2api-bundle.tar.gz | tar -xz"
+          fi
