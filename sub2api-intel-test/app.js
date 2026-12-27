@@ -18,9 +18,15 @@
     try { history.replaceState(null, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash); } catch (_e) {}
   }
 
-  // Resolve all URLs from the current page address (<base> injected per request), never a fixed base URL.
+  // Resolve all URLs from the current page's own address (window.location), never a hardcoded base URL.
+  function pageDirHref() {
+    var p = window.location.pathname || "/intel-test";
+    p = p.replace(/\/(index\.html|app\.js|styles\.css)$/, "");
+    if (p.slice(-1) !== "/") p += "/";
+    return window.location.origin + p;
+  }
   function currentUrl(rel) {
-    return new URL(rel, document.baseURI || window.location.href).href;
+    return new URL(rel, pageDirHref()).href;
   }
 
   var PRESETS_FALLBACK = {
@@ -530,7 +536,7 @@
     } else if (j.prompt_kind === "svg") {
       tabButtons = tabDef("preview", "动画 / 矢量预览") + tabDef("code", "提取的代码") + tabDef("raw", "完整原始回复");
       if (state.detailTab === "preview") {
-        var pvUrl = new URL(j.preview_url || ("preview/" + j.id), document.baseURI || window.location.href);
+        var pvUrl = new URL(j.preview_url || ("preview/" + j.id), pageDirHref());
         pvUrl.searchParams.set("_t", String(Math.floor(Date.now() / 30000)));
         var ticketSrc = pvUrl.href;
         if (j.status === "running") {
@@ -966,7 +972,7 @@
     }
     if (e.target.closest("[data-open-preview-win]")) {
       if (state.detailJob && state.detailJob.preview_url) {
-        window.open(new URL(state.detailJob.preview_url, document.baseURI || window.location.href).href, "_blank", "noopener");
+        window.open(new URL(state.detailJob.preview_url, pageDirHref()).href, "_blank", "noopener");
       }
       return;
     }

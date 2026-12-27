@@ -933,10 +933,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             payload = (ROOT / asset).read_bytes()
             if asset == "index.html":
-                base_tag = '<base href="' + self._public_base_href(raw_request_path or path) + '">'
+                base_href = self._public_base_href(raw_request_path or path)
+                base_dir = base_href.rstrip("/")
                 html_text = payload.decode("utf-8")
-                if "<base " not in html_text:
-                    html_text = html_text.replace("</head>", "  " + base_tag + "\n</head>", 1)
+                # Explicit same-origin paths for <link>/<script> so they never depend on <base> position,
+                # and place <base> right after charset meta (before any URL-bearing elements).
+                html_text = html_text.replace('href="styles.css"', f'href="{base_dir}/styles.css"', 1)
+                html_text = html_text.replace('src="app.js"', f'src="{base_dir}/app.js"', 1)
+                base_tag = f'<base href="{base_href}">'
+                if "<base " in html_text:
+                    html_text = re.sub(r'<base\s+href="[^"]*">', base_tag, html_text, count=1)
+                elif '<meta charset="utf-8">' in html_text:
+                    html_text = html_text.replace('<meta charset="utf-8">', '<meta charset="utf-8">\n  ' + base_tag, 1)
+                else:
+                    html_text = html_text.replace("<head>", "<head>\n  " + base_tag, 1)
                 payload = html_text.encode("utf-8")
         except OSError:
             send_json(self, 500, {"message": "页面资源不可用"})

@@ -482,8 +482,9 @@ class ServerStorageAndApiTests(unittest.TestCase):
             with urllib.request.urlopen(raw_html_req, timeout=5) as r:
                 raw_html = r.read().decode()
             self.assertIn('<base href="/intel-test/">', raw_html)
-            self.assertIn('href="styles.css"', raw_html)
-            self.assertIn('src="app.js"', raw_html)
+            self.assertIn('href="/intel-test/styles.css"', raw_html)
+            self.assertIn('src="/intel-test/app.js"', raw_html)
+            self.assertLess(raw_html.index("<base "), raw_html.index("styles.css"), "<base> must precede URL-bearing link/script tags")
 
             # Preview URL in job API responses must be relative (resolved against document.baseURI).
             srv_src = (PKG / "server.py").read_text()
