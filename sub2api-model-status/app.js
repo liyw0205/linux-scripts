@@ -13,7 +13,8 @@
     history.replaceState(null, "", window.location.pathname + (cleanQuery ? "?" + cleanQuery : ""));
   }
 
-  var state = { models: [], loading: false, selectedModel: null, hours: 24, mappingItems: Object.create(null) };
+  var state = { models: [], loading: false, selectedModel: null, hours: 24, mappingItems: Object.create(null), rankSort: 'all', rankExpanded: Object.create(null) };
+  try { var savedRank = localStorage.getItem('ms_rank_sort'); if (savedRank === 'all' || savedRank === 'ttft' || savedRank === 'speed') state.rankSort = savedRank; } catch (_e) {}
   var el = {
     updated: document.getElementById("ms-updated"),
     search: document.getElementById("ms-search"),
@@ -92,14 +93,127 @@
     return (Number.isFinite(Number(value)) ? Number(value) : 100).toFixed(1) + "%";
   }
 
+  function fmtTtftShort(ms) {
+    var n = Number(ms || 0);
+    if (!(n > 0)) return "-";
+    return (n / 1000).toFixed(2).replace(/0+$/, "").replace(/\.$/, "") + "s";
+  }
+
+  function fmtSpeedShort(v) {
+    var n = Number(v || 0);
+    if (!(n > 0)) return "-";
+    return String(n >= 10 ? Math.round(n) : Math.round(n * 10) / 10);
+  }
+
   function latencyMetrics(status) {
     var first = Number(status.recent_avg_first_response_time || 0);
     var speed = Number(status.recent_avg_output_token_speed || 0);
-    return '<div class="ms-latency"><span>近期平均首字延迟：' +
-      (first > 0 ? (first / 1000).toFixed(2).replace(/0+$/, "").replace(/\.$/, "") + " s" : "-") +
-      '</span><span>近期平均输出速度：' +
-      (speed > 0 ? (speed >= 10 ? Math.round(speed) : speed.toFixed(1).replace(/\.0$/, "")) + " token/s" : "-") +
-      "</span></div>";
+    return '<div class="ms-latency ms-latency-compact"><span title="近期平均首字延迟">TTFT <strong>' + fmtTtftShort(first) +
+      '</strong></span><span title="近期平均输出速度">速度 <strong>' + fmtSpeedShort(speed) + '</strong>' + (speed > 0 ? '<small> t/s</small>' : '') + "</span></div>";
+  }
+
+  function rankKey(c) {
+    return c.channel_id == null ? "unattributed" : String(c.channel_id);
+  }
+
+  // Compute TTFT rank, output-speed rank and composite (0-100) ranking for channels of one model.
+  function computeRanks(channels) {
+    var list = (channels || []).map(function (c) {
+      var first = Number(c.recent_avg_first_response_time || 0);
+      var speed = Number(c.recent_avg_output_token_speed || 0);
+      return {
+        c: c,
+        key: rankKey(c),
+        ttft: first > 0 ? first : 0,
+        speed: speed > 0 ? speed : 0,
+        rankT: null,
+        rankS: null,
+        score: null,
+        compRank: null,
+        byKey: {}
+      };
+    });
+    var withT = list.filter(function (e) { return e.ttft > 0; }).sort(function (a, b) {
+      return a.ttft - b.ttft || b.speed - a.speed;
+    });
+    var withS = list.filter(function (e) { return e.speed > 0; }).sort(function (a, b) {
+      return b.speed - a.speed || a.ttft - b.ttft;
+    });
+    withT.forEach(function (e, i) { e.rankT = i + 1; });
+    withS.forEach(function (e, i) { e.rankS = i + 1; });
+    list.forEach(function (e) {
+      var pT = e.rankT != null ? (withT.length > 1 ? (withT.length - e.rankT) / (withT.length - 1) : 1) : null;
+      var pS = e.rankS != null ? (withS.length > 1 ? (withS.length - e.rankS) / (withS.length - 1) : 1) : null;
+      if (pT != null && pS != null) e.score = Math.round(100 * (pT + pS) / 2);
+      else if (pT != null) e.score = Math.round(100 * pT);
+      else if (pS != null) e.score = Math.round(100 * pS);
+    });
+    var ranked = list.filter(function (e) { return e.score != null; }).sort(function (a, b) {
+      return b.score - a.score || b.speed - a.speed || a.ttft - b.ttft || a.c.channel_name.localeCompare(b.c.channel_name, "zh-CN");
+    });
+    ranked.forEach(function (e, i) { e.compRank = i + 1; });
+    var byKey = Object.create(null);
+    list.forEach(function (e) { byKey[e.key] = e; });
+    return { byKey: byKey, list: list };
+  }
+
+  function sortedRankEntries(model) {
+    var ranks = computeRanks(model.channels);
+    var arr = ranks.list.slice();
+    var mode = state.rankSort;
+    arr.sort(function (a, b) {
+      if (mode === "ttft") {
+        var ta = a.ttft > 0 ? a.ttft : 1e12, tb = b.ttft > 0 ? b.ttft : 1e12;
+        return ta - tb || b.speed - a.speed;
+      }
+      if (mode === "speed") {
+        if (a.speed !== b.speed) return b.speed - a.speed;
+        return (a.ttft || 1e12) - (b.ttft || 1e12);
+      }
+      var ra = a.compRank == null ? 99999 : a.compRank, rb = b.compRank == null ? 99999 : b.compRank;
+      return ra - rb || b.score - a.score;
+    });
+    return { sorted: arr, byKey: ranks.byKey };
+  }
+
+  function rankBadgeHtml(entry) {
+    if (entry.compRank == null) return '<span class="ms-rank-num is-none" title="暂无速度数据">-</span>';
+    var cls = entry.compRank === 1 ? "r1" : entry.compRank === 2 ? "r2" : entry.compRank === 3 ? "r3" : "rn";
+    return '<span class="ms-rank-num ' + cls + '" title="综合排名 #' + entry.compRank + (entry.score != null ? "（综合分 " + entry.score + "）" : "") + '">#' + entry.compRank + "</span>";
+  }
+
+  function channelBoardHtml(model) {
+    var channels = model.channels || [];
+    if (channels.length <= 1) return "";
+    var pack = sortedRankEntries(model);
+    var expanded = !!state.rankExpanded[model.model_name];
+    var shown = expanded ? pack.sorted : pack.sorted.slice(0, 3);
+    var safeModel = escapeHtml(model.model_name);
+    var mode = state.rankSort;
+    function sortBtn(key, label, title) {
+      return '<button type="button" class="ms-rank-sort' + (mode === key ? " active" : "") + '" data-rank-sort="' + key + '" title="' + escapeHtml(title) + '">' + label + "</button>";
+    }
+    var rowsHtml = shown.map(function (entry) {
+      var c = entry.c;
+      var sInfo = statusInfo(c.current_status);
+      var statusDot = c.current_status || "green";
+      var dotTitle = sInfo.label + (c.account_status ? " · " + c.account_status : "");
+      return '<div class="ms-cb-row" data-details="' + safeModel + '" role="button" tabindex="0" title="' +
+        escapeHtml(c.channel_name) + " · " + escapeHtml(dotTitle) + " · 点击查看全部渠道详情" + '">' +
+        '<span class="ms-cb-rank">' + rankBadgeHtml(entry) + "</span>" +
+        '<span class="ms-cb-name"><i class="ms-dot ' + escapeHtml(statusDot) + '" title="' + escapeHtml(dotTitle) + '"></i><span>' + escapeHtml(c.channel_name) + "</span></span>" +
+        '<span class="ms-cb-ttft" title="近期平均首字延迟 ' + escapeHtml(fmtTtftShort(entry.ttft)) + '">' + fmtTtftShort(entry.ttft) + "</span>" +
+        '<span class="ms-cb-speed" title="近期平均输出速度 ' + escapeHtml(fmtSpeedShort(entry.speed)) + ' t/s">' + fmtSpeedShort(entry.speed) + "</span></div>";
+    }).join("");
+    return '<div class="ms-ch-board">' +
+      '<div class="ms-ch-board-head"><div class="ms-ch-board-left"><span class="ms-ch-board-label">渠道排行</span>' +
+      '<div class="ms-rank-tabs">' + sortBtn("all", "综合", "按首字延迟与输出速度综合排名") + sortBtn("ttft", "TTFT", "按近期平均首字延迟排序（越低越快）") + sortBtn("speed", "t/s", "按近期平均输出速度排序（越高越快）") + "</div></div>" +
+      (channels.length > 3
+        ? '<button type="button" class="ms-board-toggle" data-rank-toggle="' + safeModel + '">' + (expanded ? "收起" : "全部 " + channels.length) + "</button>"
+        : '<button type="button" class="ms-board-toggle" data-details="' + safeModel + '">详情</button>') +
+      "</div>" +
+      '<div class="ms-cb-cols"><span>综</span><span>渠道</span><span title="近期平均首字延迟">TTFT</span><span title="近期平均输出速度">t/s</span></div>' +
+      rowsHtml + "</div>";
   }
 
   function statusInfo(key) {
@@ -181,15 +295,16 @@
     var subtitle = selected
       ? escapeHtml(selected.channel_name) + " · " + escapeHtml(selected.platform || "-")
       : channelCount + " 个渠道";
+    var boardHtml = (!selected && channelCount > 1) ? channelBoardHtml(model) : '';
     return '<article class="ms-card">' +
       '<div class="ms-card-head"><div><h2 class="ms-card-title">' + escapeHtml(model.display_name || model.model_name) + '</h2>' +
       '<div class="ms-card-subtitle">' + subtitle + '</div></div>' +
       '<div class="ms-card-actions"><span class="ms-status ' + info.className + '">' + info.label + '</span>' +
-      '<button class="ms-icon-button" type="button" data-details="' + escapeHtml(model.model_name) + '" title="查看渠道详情" aria-label="查看 ' + escapeHtml(model.model_name) + ' 的渠道详情">' +
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></button>' +
       mappingButton(shown.mappings, JSON.stringify([model.model_name, selected ? selected.channel_id : "model"]),
         selected ? (model.display_name || model.model_name) + " · " + selected.channel_name : (model.display_name || model.model_name)) +
-      '</div></div>' +
+      '<button class="ms-icon-button" type="button" data-details="' + escapeHtml(model.model_name) + '" title="查看渠道详情" aria-label="查看 ' + escapeHtml(model.model_name) + ' 的渠道详情">' +
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></button>' +
+      '</div></div>' + boardHtml +
       '<div class="ms-metrics">' +
       '<div class="ms-metric"><div class="ms-metric-label">总请求</div><div class="ms-metric-value">' + number(shown.total_requests) + '</div></div>' +
       '<div class="ms-metric"><div class="ms-metric-label">成功率</div><div class="ms-metric-value">' + percent(shown.success_rate) + '</div></div>' +
@@ -282,15 +397,18 @@
     el.empty.textContent = state.models.length ? "没有符合筛选条件的模型" : "当前统计窗口内没有模型请求记录";
   }
 
-  function accountCard(channel, model) {
+  function accountCard(channel, model, entry) {
     var info = statusInfo(channel.current_status);
     var modelName = model.model_name;
     var mappingKey = JSON.stringify([modelName, channel.channel_id]);
+    var rankHtml = entry && entry.compRank != null
+      ? '<span class="ms-rank-chip" title="综合排名 #' + entry.compRank + ' · 首字与速度综合比较">综 #' + entry.compRank + '</span>'
+      : '';
     return '<article class="ms-card"><div class="ms-card-head"><div>' +
       '<h3 class="ms-card-title">' + escapeHtml(channel.channel_name) + '</h3>' +
       '<div class="ms-card-subtitle">' + escapeHtml(channel.platform || "-") +
       (channel.channel_id == null ? "" : " · 渠道 ID #" + escapeHtml(channel.channel_id)) + '</div></div>' +
-      '<div class="ms-card-actions"><span class="ms-status ' + info.className + '">' + info.label + '</span>' +
+      '<div class="ms-card-actions">' + rankHtml + '<span class="ms-status ' + info.className + '">' + info.label + '</span>' +
       mappingButton(channel.mappings, mappingKey, (model.display_name || modelName) + ' · ' + channel.channel_name) +
       '</div></div>' +
       '<div class="ms-card-subtitle">账号状态：' + escapeHtml(channel.account_status || "未知") + '</div>' +
@@ -312,11 +430,13 @@
     if (!model) return;
     state.selectedModel = modelName;
     el.dialogTitle.textContent = model.display_name || model.model_name;
-    el.dialogSummary.textContent = (model.channels || []).length + " 个渠道 · " +
+    var pack = sortedRankEntries(model);
+    el.dialogSummary.textContent = (model.channels || []).length + " 个渠道 · 按" +
+      (state.rankSort === "ttft" ? "首字延迟" : state.rankSort === "speed" ? "输出速度" : "综合") + "排序 · " +
       number(model.total_requests) + " 次请求 · 成功率 " + percent(model.success_rate) +
-      " · " + mappedRows(model.mappings).length + " 种映射 · " + formatTokens(model.total_tokens) + " Token";
-    el.dialogBody.innerHTML = (model.channels || []).length
-      ? model.channels.map(function (channel) { return accountCard(channel, model); }).join("")
+      " · " + formatTokens(model.total_tokens) + " Token";
+    el.dialogBody.innerHTML = pack.sorted.length
+      ? pack.sorted.map(function (entry) { return accountCard(entry.c, model, entry); }).join("")
       : '<div class="ms-empty">暂无渠道明细</div>';
     el.dialog.showModal();
   }
@@ -375,9 +495,28 @@
   }
 
   el.grid.addEventListener("click", function (event) {
+    var sortBtn = event.target.closest("button[data-rank-sort]");
+    if (sortBtn) {
+      state.rankSort = sortBtn.getAttribute("data-rank-sort");
+      try { localStorage.setItem("ms_rank_sort", state.rankSort); } catch (_e) {}
+      render();
+      return;
+    }
+    var toggleBtn = event.target.closest("button[data-rank-toggle]");
+    if (toggleBtn) {
+      var name = toggleBtn.getAttribute("data-rank-toggle");
+      state.rankExpanded[name] = !state.rankExpanded[name];
+      render();
+      return;
+    }
     handleMappingClick(event);
-    var button = event.target.closest("button[data-details]");
-    if (button) openDetails(button.dataset.details);
+    var row = event.target.closest("[data-details]");
+    if (row) openDetails(row.getAttribute("data-details"));
+  });
+  el.grid.addEventListener("keydown", function (event) {
+    if (event.key === "Enter" && event.target.classList && event.target.classList.contains("ms-cb-row")) {
+      openDetails(event.target.getAttribute("data-details"));
+    }
   });
   el.dialogBody.addEventListener("click", handleMappingClick);
   el.close.addEventListener("click", function () { el.dialog.close(); });
