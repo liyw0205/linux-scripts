@@ -162,6 +162,7 @@ def init_storage() -> None:
             ensure_cols("schedules", [
                 ("ua_preset", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("ua_custom", "TEXT NOT NULL DEFAULT ''"),
+                ("channel_ids", "TEXT NOT NULL DEFAULT '[]'"),
             ])
             # Recover jobs interrupted by a service restart.
             now = time.time()
@@ -582,6 +583,29 @@ def compute_prompt_for(preset_id: str, custom_prompt: str = "") -> tuple[str, st
     return text, preset_id, preset["kind"]
 
 
+def schedule_channel_ids(sched) -> list[int]:
+    """Resolve the channel list of a schedule; falls back to the legacy single channel_id."""
+    if not isinstance(sched, dict):
+        sched = dict(sched)  # sqlite3.Row has no .get()
+    raw = sched.get("channel_ids")
+    ids: list[int] = []
+    try:
+        parsed = json.loads(raw or "[]")
+        if isinstance(parsed, list):
+            ids = [int(i) for i in parsed if str(i).isdigit() and int(i) > 0]
+    except (ValueError, TypeError):
+        ids = []
+    if not ids and sched.get("channel_id"):
+        ids = [int(sched["channel_id"])]
+    seen: set[int] = set()
+    out = []
+    for i in ids:
+        if i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out
+
+
 def scheduler_loop() -> None:
     while True:
         try:
@@ -600,18 +624,23 @@ def scheduler_loop() -> None:
                 )
                 if running_for_sched:
                     continue
-                account = fetch_account_raw(int(sched["channel_id"]))
-                if not account:
-                    continue
                 prompt, preset_id, _ = compute_prompt_for(sched["prompt_preset"], sched["custom_prompt"])
                 if not prompt:
                     continue
-                job = enqueue_job(
-                    account=account, model=sched["model"], api_type=sched["api_type"],
-                    prompt_preset=preset_id, prompt=prompt, max_tokens=int(sched["max_tokens"]),
-                    apply_mapping=False, source="schedule", schedule_id=int(sched["id"]),
-                )
-                db_execute("UPDATE schedules SET last_job_id=? WHERE id=?", (job["id"], int(sched["id"])))
+                last_job_id = str(sched["last_job_id"] or "")
+                for cid in schedule_channel_ids(sched):
+                    account = fetch_account_raw(cid)
+                    if not account:
+                        continue
+                    job = enqueue_job(
+                        account=account, model=sched["model"], api_type=sched["api_type"],
+                        prompt_preset=preset_id, prompt=prompt, max_tokens=int(sched["max_tokens"]),
+                        apply_mapping=False, source="schedule", schedule_id=int(sched["id"]),
+                        ua_preset=(sched["ua_preset"] if "ua_preset" in sched.keys() else "auto") or "auto",
+                        ua_custom=(sched["ua_custom"] if "ua_custom" in sched.keys() else "") or "",
+                    )
+                    last_job_id = job["id"]
+                db_execute("UPDATE schedules SET last_job_id=? WHERE id=?", (last_job_id, int(sched["id"])))
         except Exception as exc:  # noqa: BLE001
             print(f"scheduler error: {type(exc).__name__}: {exc}", flush=True)
         time.sleep(10)
@@ -1008,6 +1037,7 @@ class Handler(BaseHTTPRequestHandler):
                 items = []
                 for r in rows:
                     d = dict(r)
+                    d["channel_ids"] = schedule_channel_ids(r)
                     j = db_query("SELECT status, verdict_json, finished_at FROM jobs WHERE id=?", (d["last_job_id"],))
                     if j:
                         vj = json.loads(j[0]["verdict_json"] or "{}")
@@ -1034,8 +1064,12 @@ class Handler(BaseHTTPRequestHandler):
         schedules = []
         for r in srows:
             d = dict(r)
-            ch_name = next((c["name"] for c in channels if c["id"] == d["channel_id"]), f"已删除渠道 #{d['channel_id']}")
-            d["channel_name"] = ch_name
+            ids = schedule_channel_ids(r)
+            d["channel_ids"] = ids
+            d["channel_names"] = [
+                next((c["name"] for c in channels if c["id"] == cid), f"#{cid}") for cid in ids
+            ]
+            d["channel_name"] = d["channel_names"][0] if d["channel_names"] else f"已删除渠道 #{d['channel_id']}"
             if d["last_job_id"]:
                 j = db_query("SELECT status, verdict_json FROM jobs WHERE id=?", (d["last_job_id"],))
                 if j:
@@ -1279,13 +1313,27 @@ class Handler(BaseHTTPRequestHandler):
         send_json(self, 200, {"job": get_job(job_id, include_output=False)})
 
     def _post_schedule(self, body: dict) -> None:
-        try:
-            channel_id = int(body.get("channel_id") or 0)
-        except (TypeError, ValueError):
-            channel_id = 0
-        account = fetch_account_raw(channel_id) if channel_id > 0 else None
-        if not account:
-            raise ValueError("所选渠道不存在或已删除")
+        raw_ids = body.get("channel_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raw_ids = [body.get("channel_id")]
+        channel_ids: list[int] = []
+        for value in raw_ids:
+            try:
+                cid = int(value)
+            except (TypeError, ValueError):
+                continue
+            if cid > 0 and cid not in channel_ids:
+                channel_ids.append(cid)
+        if not channel_ids:
+            raise ValueError("请至少选择一个渠道")
+        if len(channel_ids) > 30:
+            raise ValueError("单个定时计划最多选择 30 个渠道")
+        known = {int(a["id"]) for a in fetch_accounts_raw()}
+        missing = [cid for cid in channel_ids if cid not in known]
+        if missing:
+            raise ValueError(f"渠道不存在或已删除：{missing}")
+        channel_id = channel_ids[0]
+        channel_ids_json = json.dumps(channel_ids)
         model = str(body.get("model") or "").strip()
         if not model or len(model) > 200:
             raise ValueError("定时任务必须指定模型")
@@ -1322,9 +1370,9 @@ class Handler(BaseHTTPRequestHandler):
                 ua_preset_s = "auto"
             ua_custom_s = str(body.get("ua_custom") or "")[:512]
             db_execute(
-                "UPDATE schedules SET channel_id=?, enabled=?, interval_minutes=?, model=?, api_type=?, prompt_preset=?, "
+                "UPDATE schedules SET channel_id=?, channel_ids=?, enabled=?, interval_minutes=?, model=?, api_type=?, prompt_preset=?, "
                 "custom_prompt=?, max_tokens=?, next_run_at=?, updated_at=?, ua_preset=?, ua_custom=? WHERE id=?",
-                (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, next_run, now, ua_preset_s, ua_custom_s, sid),
+                (channel_id, channel_ids_json, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, next_run, now, ua_preset_s, ua_custom_s, sid),
             )
         else:
             with DB_LOCK:
@@ -1335,9 +1383,9 @@ class Handler(BaseHTTPRequestHandler):
                         ua_preset_s = "auto"
                     ua_custom_s = str(body.get("ua_custom") or "")[:512]
                     cur = conn.execute(
-                        "INSERT INTO schedules (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, "
-                        "custom_prompt, max_tokens, next_run_at, created_at, updated_at, ua_preset, ua_custom) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, now + interval_minutes * 60, now, now, ua_preset_s, ua_custom_s),
+                        "INSERT INTO schedules (channel_id, channel_ids, enabled, interval_minutes, model, api_type, prompt_preset, "
+                        "custom_prompt, max_tokens, next_run_at, created_at, updated_at, ua_preset, ua_custom) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (channel_id, channel_ids_json, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, now + interval_minutes * 60, now, now, ua_preset_s, ua_custom_s),
                     )
                     conn.commit()
                     sid = int(cur.lastrowid)
@@ -1351,19 +1399,26 @@ class Handler(BaseHTTPRequestHandler):
             send_json(self, 404, {"message": "定时计划不存在"})
             return
         sched = rows[0]
-        account = fetch_account_raw(int(sched["channel_id"]))
-        if not account:
-            raise ValueError("该计划绑定的渠道已不存在")
         prompt, preset_id, _ = compute_prompt_for(sched["prompt_preset"], sched["custom_prompt"])
-        job = enqueue_job(
-            account=account, model=sched["model"], api_type=sched["api_type"], prompt_preset=preset_id,
-            prompt=prompt, max_tokens=int(sched["max_tokens"]), apply_mapping=False, ua_preset=sched["ua_preset"] or "auto", ua_custom=sched["ua_custom"] or "",
-            source="schedule", schedule_id=sid,
-        )
+        if not prompt:
+            raise ValueError("该计划的提示词为空")
+        created = []
+        for cid in schedule_channel_ids(sched):
+            account = fetch_account_raw(cid)
+            if not account:
+                continue
+            created.append(enqueue_job(
+                account=account, model=sched["model"], api_type=sched["api_type"], prompt_preset=preset_id,
+                prompt=prompt, max_tokens=int(sched["max_tokens"]), apply_mapping=False,
+                ua_preset=sched["ua_preset"] or "auto", ua_custom=sched["ua_custom"] or "",
+                source="schedule", schedule_id=sid,
+            ))
+        if not created:
+            raise ValueError("该计划绑定的渠道均已不存在")
         now = time.time()
         db_execute("UPDATE schedules SET last_run_at=?, next_run_at=?, last_job_id=?, updated_at=? WHERE id=?",
-                   (now, now + int(sched["interval_minutes"]) * 60, job["id"], now, sid))
-        send_json(self, 200, {"job": job})
+                   (now, now + int(sched["interval_minutes"]) * 60, created[-1]["id"], now, sid))
+        send_json(self, 200, {"job": created[0], "jobs": created, "count": len(created)})
 
 
 def main() -> None:

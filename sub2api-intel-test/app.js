@@ -93,13 +93,9 @@
     codexVersion: "0.180.0",
     promptPreset: "ascii_pet",
     modelCache: {},
-    modelData: { models: [], groups: [], warnings: [], source_label: "" },
-    modelGroup: "all",
-    modelQuery: "",
-    modelLimit: 50,
-    modelLoading: false,
-    modelLoadError: "",
-    modelReqSeq: 0,
+    schedSel: new Set(),
+    schedChFilter: "all",
+    schedChSearch: "",
     histChannel: "",
     histVerdict: "",
     histSource: "",
@@ -124,10 +120,30 @@
     "it-hist-channel-filter", "it-hist-verdict-filter", "it-hist-source-filter", "it-hist-search",
     "it-export-btn", "it-clear-history-btn",
     "it-detail-dialog", "it-detail-title", "it-detail-badges", "it-detail-body",
-    "it-schedule-dialog", "it-schedule-dialog-title", "it-schedule-form", "it-sched-id", "it-sched-channel",
-    "it-sched-model", "it-sched-model-datalist", "it-sched-api", "it-sched-interval-value", "it-sched-interval-unit",
+    "it-schedule-dialog", "it-schedule-dialog-title", "it-schedule-form", "it-sched-id",
+    "it-sched-ch-count", "it-sched-ch-search", "it-sched-ch-list", "it-sched-ch-all-btn", "it-sched-ch-clear-btn",
+    "it-sched-model-input", "it-sched-model-groups", "it-sched-model-list", "it-sched-model-count",
+    "it-sched-model-more", "it-sched-model-showall", "it-sched-model-warn", "it-sched-load-models",
+    "it-sched-api", "it-sched-interval-value", "it-sched-interval-unit",
     "it-sched-preset", "it-sched-ua", "it-sched-prompt", "it-sched-max-tokens", "it-sched-enabled", "it-help-dialog"
   ].forEach(function (id) { el[id] = document.getElementById(id); });
+
+  // Reusable model picker state; main launch card and schedule dialog each own a box.
+  function newBox(ids, hasChannels) {
+    return { data: { models: [], groups: [], warnings: [], source_label: "" },
+      group: "all", query: "", limit: 50, loading: false, loadError: "", seq: 0,
+      ids: ids, hasChannels: hasChannels };
+  }
+  var mainBox = newBox({
+    input: "it-model-input", groups: "it-model-groups", list: "it-model-list", count: "it-model-count",
+    more: "it-model-more-btn", showall: "it-model-showall-btn", warn: "it-model-warning",
+    hint: "it-model-hint", loadbtn: "it-load-models-btn"
+  }, function () { return state.selected.size; });
+  var schedBox = newBox({
+    input: "it-sched-model-input", groups: "it-sched-model-groups", list: "it-sched-model-list", count: "it-sched-model-count",
+    more: "it-sched-model-more", showall: "it-sched-model-showall", warn: "it-sched-model-warn",
+    hint: null, loadbtn: "it-sched-load-models"
+  }, function () { return state.schedSel.size; });
 
   function esc(value) {
     return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
@@ -259,22 +275,30 @@
     }).join("");
   }
 
+  function resetBoxFilter(box) {
+    box.group = "all";
+    box.limit = 50;
+    box.query = el[box.ids.input].value.trim();
+  }
+
+  function clearBoxData(box, hintMsg) {
+    box.data = { models: [], groups: [], warnings: [], source_label: "" };
+    box.loadError = "";
+    if (hintMsg && box.ids.hint) el[box.ids.hint].textContent = hintMsg;
+    renderModelGroups(box);
+    renderModelBox(box);
+  }
+
   function onSelectionChanged() {
-    state.modelGroup = "all";
-    state.modelLimit = 50;
-    state.modelQuery = el["it-model-input"].value.trim();
+    resetBoxFilter(mainBox);
     renderChannels();
-    renderModelGroups();
-    renderModelBox();
+    renderModelGroups(mainBox);
+    renderModelBox(mainBox);
     var ids = Array.from(state.selected);
     if (ids.length) {
-      loadModelsForChannels(ids, false);
+      loadModelsForChannels(ids, false, mainBox);
     } else {
-      state.modelData = { models: [], groups: [], warnings: [], source_label: "" };
-      state.modelLoadError = "";
-      el["it-model-hint"].textContent = "未勾选渠道：可直接在上方输入自定义模型名，或先勾选渠道自动加载模型列表。";
-      renderModelGroups();
-      renderModelBox();
+      clearBoxData(mainBox, "未勾选渠道：可直接在上方输入自定义模型名，或先勾选渠道自动加载模型列表。");
     }
   }
 
@@ -311,8 +335,8 @@
     return "其他";
   }
 
-  function availableFilterGroups() {
-    var models = state.modelData.models || [];
+  function availableFilterGroups(data) {
+    var models = data.models || [];
     var chips = [];
     if (models.length >= 12) {
       var famCounts = {};
@@ -322,68 +346,69 @@
       });
       var families = Object.keys(famCounts).filter(function (f) { return f !== "其他" && famCounts[f] >= 2; });
       var order = ["GPT", "Claude", "Gemini", "GLM", "DeepSeek", "Qwen", "Grok", "Kimi", "Doubao", "Llama"];
-      families.sort(function (a, b) {
-        var ia = order.indexOf(a), ib = order.indexOf(b);
-        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || famCounts[b] - famCounts[a];
+      families.sort(function (a2, b2) {
+        var ia = order.indexOf(a2), ib = order.indexOf(b2);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || famCounts[b2] - famCounts[a2];
       });
       families.slice(0, 7).forEach(function (f) {
         chips.push({ key: "fam:" + f, label: f, count: famCounts[f], title: "按模型系列 " + f + " 快速分组筛选" });
       });
     }
     // Reuse Sub2API groups only when they actually overlap with channel's models (skip empty template groups).
-    (state.modelData.groups || []).forEach(function (g) {
+    (data.groups || []).forEach(function (g) {
       var cnt = models.filter(function (m) { return groupMatchesModel(g, m); }).length;
       if (cnt > 0) chips.push({ key: "grp:" + g.name, label: "分组·" + g.name, count: cnt, title: "复用 Sub2API 分组「" + g.name + "」的模型范围" });
     });
     return chips;
   }
 
-  function renderModelGroups() {
-    var models = state.modelData.models || [];
-    var chips = availableFilterGroups();
+  function renderModelGroups(box) {
+    var models = box.data.models || [];
+    var chips = availableFilterGroups(box.data);
+    var groupsEl = el[box.ids.groups];
     if (!chips.length || models.length < 8) {
-      el["it-model-groups"].hidden = true;
-      el["it-model-groups"].innerHTML = "";
+      groupsEl.hidden = true;
+      groupsEl.innerHTML = "";
       return;
     }
-    el["it-model-groups"].hidden = false;
-    var html = '<button type="button" class="it-mg-chip' + (state.modelGroup === "all" ? " active" : "") + '" data-mgroup="all">全部 ' + models.length + "</button>";
+    groupsEl.hidden = false;
+    var html = '<button type="button" class="it-mg-chip' + (box.group === "all" ? " active" : "") + '" data-mgroup="all">全部 ' + models.length + "</button>";
     html += chips.map(function (c) {
-      var active = state.modelGroup === c.key;
+      var active = box.group === c.key;
       return '<button type="button" class="it-mg-chip' + (active ? " active" : "") + '" data-mgroup="' + esc(c.key) + '" title="' + esc(c.title) + '">' +
         esc(c.label) + " " + c.count + "</button>";
     }).join("");
-    el["it-model-groups"].innerHTML = html;
+    groupsEl.innerHTML = html;
   }
 
-  function renderModelBox() {
-    var box = el["it-model-list"];
-    if (state.modelLoading) {
-      box.innerHTML = '<div class="it-m-status">正在请求所选渠道的模型接口…</div>';
-      el["it-model-count"].textContent = "加载中";
-      el["it-model-more-btn"].hidden = true;
-      el["it-model-showall-btn"].hidden = true;
-      el["it-model-warning"].hidden = true;
+  function renderModelBox(box) {
+    var listEl = el[box.ids.list];
+    if (box.loading) {
+      listEl.innerHTML = '<div class="it-m-status">正在请求所选渠道的模型接口…</div>';
+      el[box.ids.count].textContent = "加载中";
+      el[box.ids.more].hidden = true;
+      el[box.ids.showall].hidden = true;
+      el[box.ids.warn].hidden = true;
       return;
     }
 
-    var allModels = state.modelData.models || [];
-    var rawInput = el["it-model-input"].value.trim();
+    var allModels = box.data.models || [];
+    var rawInput = el[box.ids.input].value.trim();
     var groupList = allModels;
-    if (state.modelGroup !== "all") {
-      if (state.modelGroup.indexOf("fam:") === 0) {
-        var fam = state.modelGroup.slice(4);
+    if (box.group !== "all") {
+      if (box.group.indexOf("fam:") === 0) {
+        var fam = box.group.slice(4);
         groupList = groupList.filter(function (m) { return detectModelFamily(m) === fam; });
-      } else if (state.modelGroup.indexOf("grp:") === 0) {
-        var gname = state.modelGroup.slice(4);
-        var g = (state.modelData.groups || []).find(function (item) { return item.name === gname; });
+      } else if (box.group.indexOf("grp:") === 0) {
+        var gname = box.group.slice(4);
+        var g = (box.data.groups || []).find(function (item) { return item.name === gname; });
         if (g) groupList = groupList.filter(function (m) { return groupMatchesModel(g, m); });
       }
     }
-    var q = state.modelQuery.toLowerCase();
+    var q = box.query.toLowerCase();
     var matched = q ? groupList.filter(function (m) { return m.toLowerCase().indexOf(q) !== -1; }) : groupList;
     var total = matched.length;
-    var shown = matched.slice(0, state.modelLimit);
+    var shown = matched.slice(0, box.limit);
 
     var parts = [];
     shown.forEach(function (m) {
@@ -399,28 +424,28 @@
         '<span class="it-m-radio"></span><div class="it-ch-main"><div class="it-m-name">使用自定义模型：' + esc(rawInput) + '</div></div><span class="it-badge it-badge-primary it-m-tag">自定义</span></div>');
     }
 
-    if (state.modelLoadError) {
-      parts.unshift('<div class="it-m-error-box"><strong>模型列表加载失败</strong><p>' + esc(state.modelLoadError) + "</p>" +
+    if (box.loadError) {
+      parts.unshift('<div class="it-m-error-box"><strong>模型列表加载失败</strong><p>' + esc(box.loadError) + "</p>" +
         '<button type="button" class="it-btn it-btn-xs" data-retry-models="1">重试加载</button>' +
         '<small>你仍可在上方直接输入模型名后提交测试</small></div>');
     } else if (!parts.length) {
       if (q && allModels.length) {
-        parts.push('<div class="it-m-status">没有匹配「' + esc(state.modelQuery) + '」的列表模型<small>可直接点击上方按钮使用自定义模型，或清空筛选</small></div>');
-      } else if (state.selected.size) {
+        parts.push('<div class="it-m-status">没有匹配「' + esc(box.query) + '」的列表模型<small>可直接点击上方按钮使用自定义模型，或清空筛选</small></div>');
+      } else if (box.hasChannels()) {
         parts.push('<div class="it-m-status">暂无可自动展示的模型<small>可直接在上方输入渠道支持的模型名进行测试</small></div>');
       } else {
         parts.push('<div class="it-m-status">勾选渠道后自动加载模型列表<small>也可直接在上方输入自定义模型名</small></div>');
       }
     }
 
-    box.innerHTML = parts.join("");
-    el["it-model-count"].textContent = (q || state.modelGroup !== "all" ? "匹配 " : "") + total + " 个模型" + (total > shown.length ? "（已显示 " + shown.length + "）" : "");
-    el["it-model-more-btn"].hidden = !(total > state.modelLimit);
-    if (total > state.modelLimit) el["it-model-more-btn"].textContent = "加载更多（还有 " + (total - shown.length) + " 个）";
-    el["it-model-showall-btn"].hidden = !(q || state.modelGroup !== "all");
+    listEl.innerHTML = parts.join("");
+    el[box.ids.count].textContent = (q || box.group !== "all" ? "匹配 " : "") + total + " 个模型" + (total > shown.length ? "（已显示 " + shown.length + "）" : "");
+    el[box.ids.more].hidden = !(total > box.limit);
+    if (total > box.limit) el[box.ids.more].textContent = "加载更多（还有 " + (total - shown.length) + " 个）";
+    el[box.ids.showall].hidden = !(q || box.group !== "all");
 
-    var warns = state.modelData.warnings || [];
-    var warnBox = el["it-model-warning"];
+    var warns = box.data.warnings || [];
+    var warnBox = el[box.ids.warn];
     if (warns.length) {
       warnBox.hidden = false;
       warnBox.innerHTML = warns.map(function (w) { return "<div>⚠ " + esc(w) + "</div>"; }).join("") +
@@ -429,25 +454,24 @@
       warnBox.hidden = true;
       warnBox.innerHTML = "";
     }
-
   }
 
-  function scrollSelectedIntoView() {
-    var box = el["it-model-list"];
-    var selRow = box.querySelector(".it-m-item.selected");
+  function scrollSelectedIntoView(box) {
+    var listEl = el[box.ids.list];
+    var selRow = listEl.querySelector(".it-m-item.selected");
     if (!selRow) return;
     var rTop = selRow.offsetTop, rBot = rTop + selRow.offsetHeight;
-    if (rTop < box.scrollTop) box.scrollTop = Math.max(0, rTop - 8);
-    else if (rBot > box.scrollTop + box.clientHeight) box.scrollTop = rBot - box.clientHeight + 8;
+    if (rTop < listEl.scrollTop) listEl.scrollTop = Math.max(0, rTop - 8);
+    else if (rBot > listEl.scrollTop + listEl.clientHeight) listEl.scrollTop = rBot - listEl.clientHeight + 8;
   }
 
-  function loadModelsForChannels(ids, force) {
+  function loadModelsForChannels(ids, force, box) {
     if (!ids.length) return;
-    var seq = ++state.modelReqSeq;
-    state.modelLoading = true;
-    state.modelLoadError = "";
-    el["it-load-models-btn"].textContent = "加载中…";
-    renderModelBox();
+    var seq = ++box.seq;
+    box.loading = true;
+    box.loadError = "";
+    if (el[box.ids.loadbtn]) el[box.ids.loadbtn].textContent = "加载中…";
+    renderModelBox(box);
     var slice = ids.slice(0, 8);
     Promise.all(slice.map(function (cid) {
       if (!force && state.modelCache[cid]) return Promise.resolve(state.modelCache[cid]);
@@ -459,7 +483,7 @@
         return { models: [], groups: [], warnings: [], source_label: "", __error: "渠道 " + (chObj ? chObj.name : ("#" + cid)) + "：" + (err.message || "请求失败") };
       });
     })).then(function (results) {
-      if (seq !== state.modelReqSeq) return;
+      if (seq !== box.seq) return;
       var seen = Object.create(null), models = [], groupMap = Object.create(null), groupOrder = [], warnings = [], hardErrors = [];
       results.forEach(function (r) {
         (r.models || []).forEach(function (m) {
@@ -476,34 +500,81 @@
           }
         });
         (r.warnings || []).forEach(function (w) {
-          var txt = slice.length > 1 && r.__channel_name ? "[" + r.__channel_name + "] " + w : w;
-          if (warnings.indexOf(txt) === -1) warnings.push(txt);
+          if (warnings.indexOf(w) === -1) warnings.push(w);
         });
         if (r.__error) hardErrors.push(r.__error);
       });
       var groups = groupOrder.map(function (k) { return groupMap[k]; });
       var sourceLabel = slice.length === 1 ? (results[0].source_label || "渠道模型接口") : ("合并所选 " + slice.length + " 个渠道模型（去重）");
       if (hardErrors.length && hardErrors.length === results.length) {
-        state.modelLoadError = hardErrors.join("；");
+        box.loadError = hardErrors.join("；");
       } else {
-        state.modelLoadError = "";
+        box.loadError = "";
         hardErrors.forEach(function (e) { warnings.push("部分模型源加载失败：" + e); });
       }
-      state.modelData = { models: models, groups: groups, warnings: warnings, source_label: sourceLabel };
-      if (!el["it-model-input"].value.trim() && models.length) {
-        el["it-model-input"].value = models[0];
-        state.modelQuery = "";
+      box.data = { models: models, groups: groups, warnings: warnings, source_label: sourceLabel };
+      if (!el[box.ids.input].value.trim() && models.length) {
+        el[box.ids.input].value = models[0];
+        box.query = "";
       }
-      el["it-model-hint"].textContent = "模型来源：" + sourceLabel + " · 请求时按输入的模型名原样发送（不使用 Sub2API 模型映射）。";
-      renderModelGroups();
-      renderModelBox();
+      if (box.ids.hint) el[box.ids.hint].textContent = "模型来源：" + sourceLabel + " · 请求时按输入的模型名原样发送（不使用 Sub2API 模型映射）。";
+      renderModelGroups(box);
+      renderModelBox(box);
     }).finally(function () {
-      if (seq === state.modelReqSeq) {
-        state.modelLoading = false;
-        el["it-load-models-btn"].textContent = "刷新模型列表";
-        renderModelBox();
+      if (seq === box.seq) {
+        box.loading = false;
+        if (el[box.ids.loadbtn]) el[box.ids.loadbtn].textContent = "刷新模型列表";
+        renderModelBox(box);
       }
     });
+  }
+
+  function bindModelPicker(box, getIds, emptyToast) {
+    el[box.ids.input].addEventListener("input", function (e) {
+      box.query = e.target.value.trim();
+      box.limit = 50;
+      renderModelBox(box);
+    });
+    el[box.ids.groups].addEventListener("click", function (e) {
+      var btn = e.target.closest("[data-mgroup]");
+      if (!btn) return;
+      box.group = btn.getAttribute("data-mgroup");
+      box.limit = 50;
+      renderModelGroups(box);
+      renderModelBox(box);
+    });
+    el[box.ids.list].addEventListener("click", function (e) {
+      if (e.target.closest("[data-retry-models]")) {
+        var idsR = getIds();
+        if (idsR.length) loadModelsForChannels(idsR, true, box);
+        return;
+      }
+      var item = e.target.closest("[data-pick-model]");
+      if (!item) return;
+      el[box.ids.input].value = item.getAttribute("data-pick-model");
+      box.query = "";
+      renderModelBox(box);
+      scrollSelectedIntoView(box);
+    });
+    el[box.ids.more].addEventListener("click", function () {
+      box.limit += 50;
+      renderModelBox(box);
+    });
+    el[box.ids.showall].addEventListener("click", function () {
+      box.query = "";
+      box.group = "all";
+      box.limit = 50;
+      renderModelGroups(box);
+      renderModelBox(box);
+      scrollSelectedIntoView(box);
+    });
+    if (el[box.ids.loadbtn]) {
+      el[box.ids.loadbtn].addEventListener("click", function () {
+        var ids = getIds();
+        if (!ids.length) { showToast(emptyToast, true); return; }
+        loadModelsForChannels(ids, true, box);
+      });
+    }
   }
 
   // ---------------- Running, schedules, history rendering ----------------
@@ -558,7 +629,7 @@
 
   function scheduleStructureSignature() {
     return JSON.stringify((state.schedules || []).map(function (s) {
-      return [s.id, s.enabled, s.interval_minutes, s.model, s.api_type, s.prompt_preset, s.custom_prompt, s.channel_id, s.last_job_id, s.last_job_status, s.last_job_verdict_label, s.channel_name];
+      return [s.id, s.enabled, s.interval_minutes, s.model, s.api_type, s.prompt_preset, s.channel_ids, s.last_job_id, s.last_job_status, s.last_job_verdict_label, s.channel_name];
     }));
   }
   var lastSchedSig = "";
@@ -579,18 +650,23 @@
     }
     el["it-schedule-list"].innerHTML = list.map(function (s) {
       var lastBadge = s.last_job_id
-        ? '<button type="button" class="it-link-btn" data-view-job="' + esc(s.last_job_id) + '">' + esc(s.last_job_verdict_label || (s.last_job_status === "running" || s.last_job_status === "queued" ? "执行中…" : "查看上次")) + "</button>"
-        : '<span>暂无记录</span>';
+        ? '<button type="button" class="it-link-btn" data-view-job="' + esc(s.last_job_id) + '">' + esc(s.last_job_verdict_label || (s.last_job_status === "running" || s.last_job_status === "queued" ? "执行中…" : "查看")) + "</button>"
+        : '<span class="it-muted">暂无</span>';
+      var names = s.channel_names || [];
+      var chTitle = names.length ? names.join("、") : (s.channel_name || ("渠道 #" + s.channel_id));
+      var chLabel = names.length > 1
+        ? esc(names[0]) + '<span class="it-badge it-badge-muted it-sched-more-ch">+' + (names.length - 1) + "</span>"
+        : esc(s.channel_name || ("渠道 #" + s.channel_id));
       return '<div class="it-sched-item">' +
-        '<div class="it-sched-main"><div class="it-sched-top">' +
         '<label class="it-switch" title="启用/停用定时计划"><input type="checkbox" data-toggle-sched="' + s.id + '"' + (s.enabled ? " checked" : "") + '><span class="it-switch-track"></span></label>' +
-        '<strong>' + esc(s.channel_name || ("渠道 #" + s.channel_id)) + "</strong>" +
-        '<span class="it-model-chip">' + esc(s.model) + "</span>" +
+        '<div class="it-sched-main"><div class="it-sched-top">' +
+        '<strong class="it-sched-ch" title="' + esc(chTitle) + '">' + chLabel + "</strong>" +
+        '<span class="it-model-chip" title="' + esc(s.model) + '">' + esc(s.model) + "</span>" +
         '<span class="it-badge it-badge-primary">' + esc(API_LABELS[s.api_type] || s.api_type) + "</span>" +
         '<span class="it-badge it-badge-neutral">' + esc(presetInfo(s.prompt_preset).short_label) + "</span></div>" +
         '<div class="it-sched-meta"><span>' + esc(fmtInterval(s.interval_minutes)) + '</span>' +
-        "<span>下次：<b data-sched-countdown=\"" + s.id + '" data-next="' + (s.next_run_at || 0) + '">' + countdownText(s.next_run_at) + "</b></span>" +
-        "<span>上次结果：" + lastBadge + "</span></div></div>" +
+        '<span>下次 <b data-sched-countdown="' + s.id + '" data-next="' + (s.next_run_at || 0) + '">' + countdownText(s.next_run_at) + "</b></span>" +
+        "<span>上次 " + lastBadge + "</span></div></div>" +
         '<div class="it-sched-actions">' +
         '<button type="button" class="it-btn it-btn-xs" data-run-sched="' + s.id + '">立即测</button>' +
         '<button type="button" class="it-btn it-btn-xs" data-edit-sched="' + s.id + '">编辑</button>' +
@@ -1118,11 +1194,45 @@
 
   // ---------------- Schedule dialog ----------------
 
-  function fillScheduleChannelOptions(selectedId) {
-    el["it-sched-channel"].innerHTML = state.channels.map(function (c) {
-      return '<option value="' + c.id + '">' + esc(c.name) + " (#" + c.id + ") · " + esc(c.status_label) + "</option>";
+  function filteredSchedChannels() {
+    var q = state.schedChSearch.trim().toLowerCase();
+    return state.channels.filter(function (c) {
+      if (state.schedChFilter === "enabled" && !c.enabled) return false;
+      if (state.schedChFilter === "disabled" && c.enabled) return false;
+      if (q && (c.name + " #" + c.id + " " + c.id + " " + c.platform).toLowerCase().indexOf(q) === -1) return false;
+      return true;
+    });
+  }
+
+  function renderSchedChannels() {
+    el["it-sched-ch-count"].textContent = "已选 " + state.schedSel.size;
+    var list = filteredSchedChannels();
+    if (!list.length) {
+      el["it-sched-ch-list"].innerHTML = '<div class="it-empty">没有匹配的渠道</div>';
+      return;
+    }
+    el["it-sched-ch-list"].innerHTML = list.map(function (c) {
+      var sel = state.schedSel.has(c.id);
+      return '<div class="it-ch-item' + (sel ? " selected" : "") + '" data-sched-ch-id="' + c.id + '" role="option" aria-selected="' + (sel ? "true" : "false") + '" tabindex="0">' +
+        '<input type="checkbox" class="it-ch-check" tabindex="-1" aria-label="选择 ' + esc(c.name) + '"' + (sel ? " checked" : "") + ">" +
+        '<div class="it-ch-main"><div class="it-ch-name"><span>' + esc(c.name) + '</span><span class="it-ch-id">#' + c.id + "</span></div>" +
+        '<div class="it-ch-meta"><span>' + esc(c.platform || "-") + "</span>" + (c.has_proxy ? "<span>代理</span>" : "") + "</div></div>" +
+        '<div class="it-ch-tags"><span class="it-badge it-badge-' + esc(c.status_tone) + '">' + esc(c.status_label) + "</span></div></div>";
     }).join("");
-    if (selectedId) el["it-sched-channel"].value = String(selectedId);
+  }
+
+  function onSchedChannelsChanged() {
+    renderSchedChannels();
+    schedBox.group = "all";
+    schedBox.limit = 50;
+    renderModelGroups(schedBox);
+    renderModelBox(schedBox);
+    var ids = Array.from(state.schedSel);
+    if (ids.length) {
+      loadModelsForChannels(ids, false, schedBox);
+    } else {
+      clearBoxData(schedBox, null);
+    }
   }
 
   function syncSchedulePromptFromPreset() {
@@ -1131,10 +1241,28 @@
   }
 
   function openScheduleModal(existing) {
-    fillScheduleChannelOptions(existing ? existing.channel_id : (Array.from(state.selected)[0] || (state.channels[0] && state.channels[0].id)));
+    var ids = [];
+    if (existing) {
+      ids = (existing.channel_ids && existing.channel_ids.length) ? existing.channel_ids.slice() : [existing.channel_id];
+    } else {
+      ids = Array.from(state.selected);
+      if (!ids.length && state.channels.length) ids = [state.channels[0].id];
+    }
+    state.schedSel = new Set(ids.filter(function (n) { return n > 0; }));
+    state.schedChFilter = "all";
+    state.schedChSearch = "";
+    el["it-sched-ch-search"].value = "";
+    document.querySelectorAll("[data-sched-ch-filter]").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-sched-ch-filter") === "all");
+    });
+    renderSchedChannels();
+
     el["it-sched-id"].value = existing ? existing.id : "";
     el["it-schedule-dialog-title"].textContent = existing ? "编辑定时降智测试" : "新建定时降智测试";
-    el["it-sched-model"].value = existing ? existing.model : (el["it-model-input"].value.trim() || "");
+    schedBox.query = "";
+    schedBox.group = "all";
+    schedBox.limit = 50;
+    el["it-sched-model-input"].value = existing ? existing.model : (el["it-model-input"].value.trim() || "");
     el["it-sched-api"].value = existing ? existing.api_type : state.apiType;
     el["it-sched-ua"].value = existing && existing.ua_preset ? existing.ua_preset : "auto";
     var mins = existing ? Number(existing.interval_minutes) : 60;
@@ -1155,23 +1283,8 @@
     el["it-sched-max-tokens"].value = existing ? existing.max_tokens : 8192;
     el["it-sched-enabled"].checked = existing ? !!existing.enabled : true;
     el["it-schedule-dialog"].showModal();
-    loadScheduleModels();
-  }
-
-  function loadScheduleModels() {
-    var cid = parseInt(el["it-sched-channel"].value, 10);
-    if (!cid) return;
-    var cached = state.modelCache[cid];
-    if (cached) {
-      el["it-sched-model-datalist"].innerHTML = (cached.models || []).map(function (m) { return '<option value="' + esc(m) + '"></option>'; }).join("");
-      return;
-    }
-    api("/channels/" + cid + "/models").then(function (res) {
-      state.modelCache[cid] = res;
-      if (parseInt(el["it-sched-channel"].value, 10) === cid) {
-        el["it-sched-model-datalist"].innerHTML = (res.models || []).map(function (m) { return '<option value="' + esc(m) + '"></option>'; }).join("");
-      }
-    }).catch(function () {});
+    schedBox.query = "";
+    onSchedChannelsChanged();
   }
 
   // ---------------- Events ----------------
@@ -1207,49 +1320,8 @@
     onSelectionChanged();
   });
 
-  el["it-model-input"].addEventListener("input", function (e) {
-    state.modelQuery = e.target.value.trim();
-    state.modelLimit = 50;
-    renderModelBox();
-  });
-  el["it-model-groups"].addEventListener("click", function (e) {
-    var btn = e.target.closest("[data-mgroup]");
-    if (!btn) return;
-    state.modelGroup = btn.getAttribute("data-mgroup");
-    state.modelLimit = 50;
-    renderModelGroups();
-    renderModelBox();
-  });
-  el["it-model-list"].addEventListener("click", function (e) {
-    if (e.target.closest("[data-retry-models]")) {
-      var idsR = Array.from(state.selected);
-      if (idsR.length) loadModelsForChannels(idsR, true);
-      return;
-    }
-    var item = e.target.closest("[data-pick-model]");
-    if (!item) return;
-    el["it-model-input"].value = item.getAttribute("data-pick-model");
-    state.modelQuery = "";
-    renderModelBox();
-    scrollSelectedIntoView();
-  });
-  el["it-model-more-btn"].addEventListener("click", function () {
-    state.modelLimit += 50;
-    renderModelBox();
-  });
-  el["it-model-showall-btn"].addEventListener("click", function () {
-    state.modelQuery = "";
-    state.modelGroup = "all";
-    state.modelLimit = 50;
-    renderModelGroups();
-    renderModelBox();
-    scrollSelectedIntoView();
-  });
-  el["it-load-models-btn"].addEventListener("click", function () {
-    var ids = Array.from(state.selected);
-    if (!ids.length) { showToast("请先勾选左侧至少一个渠道", true); return; }
-    loadModelsForChannels(ids, true);
-  });
+  bindModelPicker(mainBox, function () { return Array.from(state.selected); }, "请先勾选左侧至少一个渠道");
+  bindModelPicker(schedBox, function () { return Array.from(state.schedSel); }, "请先勾选至少一个渠道");
   document.querySelectorAll("[data-tokens-preset]").forEach(function (b) {
     b.addEventListener("click", function () {
       el["it-max-tokens"].value = b.getAttribute("data-tokens-preset");
@@ -1504,8 +1576,34 @@
   });
 
   el["it-new-schedule-btn"].addEventListener("click", function () { openScheduleModal(null); });
-  el["it-sched-channel"].addEventListener("change", loadScheduleModels);
   el["it-sched-preset"].addEventListener("change", syncSchedulePromptFromPreset);
+  el["it-sched-ch-search"].addEventListener("input", function (e) {
+    state.schedChSearch = e.target.value;
+    renderSchedChannels();
+  });
+  document.querySelectorAll("[data-sched-ch-filter]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      state.schedChFilter = btn.getAttribute("data-sched-ch-filter");
+      document.querySelectorAll("[data-sched-ch-filter]").forEach(function (b) { b.classList.toggle("active", b === btn); });
+      renderSchedChannels();
+    });
+  });
+  el["it-sched-ch-all-btn"].addEventListener("click", function () {
+    filteredSchedChannels().forEach(function (c) { state.schedSel.add(c.id); });
+    onSchedChannelsChanged();
+  });
+  el["it-sched-ch-clear-btn"].addEventListener("click", function () {
+    state.schedSel.clear();
+    onSchedChannelsChanged();
+  });
+  el["it-sched-ch-list"].addEventListener("click", function (e) {
+    var row = e.target.closest("[data-sched-ch-id]");
+    if (!row) return;
+    var cid = parseInt(row.getAttribute("data-sched-ch-id"), 10);
+    if (state.schedSel.has(cid)) state.schedSel.delete(cid);
+    else state.schedSel.add(cid);
+    onSchedChannelsChanged();
+  });
 
   el["it-schedule-list"].addEventListener("change", function (e) {
     var cb = e.target.closest("[data-toggle-sched]");
@@ -1514,7 +1612,9 @@
     var item = (state.schedules || []).find(function (s) { return s.id === sid; });
     if (!item) return;
     api("/schedules", { method: "POST", body: {
-      id: item.id, channel_id: item.channel_id, enabled: cb.checked,
+      id: item.id,
+      channel_ids: (item.channel_ids && item.channel_ids.length) ? item.channel_ids : [item.channel_id],
+      enabled: cb.checked,
       interval_minutes: item.interval_minutes, model: item.model, api_type: item.api_type,
       prompt_preset: item.prompt_preset, custom_prompt: item.custom_prompt, max_tokens: item.max_tokens, ua_preset: item.ua_preset || "auto", ua_custom: item.ua_custom || ""
     } }).then(function () {
@@ -1531,9 +1631,13 @@
     var intervalMinutes = val * unit;
     var preset = el["it-sched-preset"].value;
     var promptVal = el["it-sched-prompt"].value;
+    var schedIds = Array.from(state.schedSel);
+    if (!schedIds.length) { showToast("请至少勾选一个渠道", true); return; }
+    var schedModel = el["it-sched-model-input"].value.trim();
+    if (!schedModel) { showToast("请选择或输入模型名", true); return; }
     var body = {
-      channel_id: parseInt(el["it-sched-channel"].value, 10),
-      model: el["it-sched-model"].value.trim(),
+      channel_ids: schedIds,
+      model: schedModel,
       api_type: el["it-sched-api"].value,
       ua_preset: el["it-sched-ua"].value || "auto",
       interval_minutes: intervalMinutes,

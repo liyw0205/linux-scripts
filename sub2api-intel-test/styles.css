@@ -323,10 +323,22 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .it-run-actions { justify-content: flex-end; width: 100%; }
   .it-run-actions .it-btn { padding: 6px 14px; }
 
-  .it-sched-item { flex-direction: column; align-items: stretch; padding: 10px; }
+  .it-sched-item { padding: 7px 8px; gap: 1px 7px; }
   .it-sched-main, .it-sched-top { min-width: 0; }
-  .it-sched-actions { justify-content: flex-end; width: 100%; }
-  .it-sched-actions .it-btn { padding: 6px 12px; }
+  .it-sched-top { gap: 4px 5px; }
+  .it-sched-top .it-model-chip { max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .it-sched-meta { font-size: 10.5px; gap: 2px 8px; }
+  .it-sched-actions { justify-content: flex-end; }
+  .it-sched-actions .it-btn { padding: 4px 9px; min-height: 28px; font-size: 11.5px; }
+
+  /* Schedule dialog becomes a full-height sheet so both pickers stay usable. */
+  .it-schedule-dialog { width: 100%; max-width: 100%; height: 100%; max-height: 100%; margin: 0; border: 0; border-radius: 0; display: none; flex-direction: column; }
+  .it-schedule-dialog[open] { display: flex; }
+  .it-schedule-form { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: hidden; }
+  .it-schedule-form .it-form-grid { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-bottom: 8px; }
+  .it-dialog-ch-list { max-height: 190px; }
+  .it-dialog-model-list { max-height: 170px; }
+  .it-schedule-form .it-dialog-foot { flex: 0 0 auto; border-top: 1px solid var(--it-border); background: var(--it-surface); padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); margin-top: 0; }
 
   .it-history-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
   .it-history-filters .it-select { width: 100%; min-width: 0; font-size: 12px; }
@@ -449,3 +461,15 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   #it-viewer-pane .it-canvas-wrap { max-height: 56vh; }
   #it-viewer-pane .it-ascii-pre { max-height: 52vh; overflow: auto; }
 }
+
+/* Compact two-line schedule cards (grid keeps switch/actions aligned without dead space) */
+.it-sched-item { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 2px 9px; padding: 8px 10px; }
+.it-sched-item .it-switch { grid-row: 1 / span 2; align-self: center; }
+.it-sched-main { grid-column: 2; min-width: 0; flex: none; }
+.it-sched-top { display: flex; align-items: center; gap: 5px 7px; flex-wrap: wrap; }
+.it-sched-ch { min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; }
+.it-sched-more-ch { padding: 0 5px; font-size: 10px; }
+.it-sched-actions { grid-column: 2; display: flex; justify-content: flex-end; gap: 5px; margin-top: 1px; flex-wrap: wrap; }
+.it-sched-meta { margin-top: 2px; }
+.it-dialog-ch-list { margin-top: 6px; max-height: 200px; }
+.it-dialog-model-list { max-height: 180px; }

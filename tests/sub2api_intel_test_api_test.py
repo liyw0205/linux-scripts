@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -611,6 +612,22 @@ class ServerStorageAndApiTests(unittest.TestCase):
         block = script[start:end]
         self.assertIn('|| resolved_menu_url=""', block)
         self.assertIn("( intel_test_menu remove >/dev/null )", block)
+
+    def test_schedule_channel_ids_multi_and_legacy(self):
+        server.init_storage()
+        row_multi = {"channel_id": 11, "channel_ids": "[11, 12, 11, \"x\"]"}
+        self.assertEqual(server.schedule_channel_ids(row_multi), [11, 12])
+        row_legacy = {"channel_id": 9, "channel_ids": "[]"}
+        self.assertEqual(server.schedule_channel_ids(row_legacy), [9])
+        row_bad = {"channel_id": 7, "channel_ids": "not-json"}
+        self.assertEqual(server.schedule_channel_ids(row_bad), [7])
+        # sqlite3.Row (no .get()) must work too — this crashed /api/overview once.
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE schedules (channel_id INTEGER, channel_ids TEXT)")
+        conn.execute("INSERT INTO schedules VALUES (21, '[21,22,21]')")
+        row = conn.execute("SELECT * FROM schedules").fetchone()
+        self.assertEqual(server.schedule_channel_ids(row), [21, 22])
 
     def test_tunnel_routes_config_only_targets_sidecar(self):
         script = (REPO / "sub2api.sh").read_text()

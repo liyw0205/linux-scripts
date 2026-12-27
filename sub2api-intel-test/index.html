@@ -236,17 +236,44 @@
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 6-12 12M6 6l12 12"/></svg>
       </button>
     </div>
-    <form id="it-schedule-form" class="it-schedule-form">
+      <form id="it-schedule-form" class="it-schedule-form">
       <input type="hidden" id="it-sched-id">
       <div class="it-form-grid">
-        <div class="it-field">
-          <label class="it-label" for="it-sched-channel">渠道（含未启用）</label>
-          <select class="it-select" id="it-sched-channel" required></select>
+        <div class="it-field it-form-span-2">
+          <div class="it-field-label-row">
+            <label class="it-label">渠道（可多选，含未启用）</label>
+            <span class="it-badge it-badge-primary" id="it-sched-ch-count">已选 0</span>
+          </div>
+          <input type="search" class="it-input" id="it-sched-ch-search" placeholder="搜索渠道名称或 #ID">
+          <div class="it-filter-row">
+            <div class="it-segment it-segment-sm" role="group" aria-label="渠道启用状态筛选">
+              <button type="button" class="active" data-sched-ch-filter="all">全部</button>
+              <button type="button" data-sched-ch-filter="enabled">启用中</button>
+              <button type="button" data-sched-ch-filter="disabled">未启用/异常</button>
+            </div>
+            <div class="it-inline-actions">
+              <button type="button" class="it-link-btn" id="it-sched-ch-all-btn">全选筛选</button>
+              <button type="button" class="it-link-btn" id="it-sched-ch-clear-btn">清空</button>
+            </div>
+          </div>
+          <div class="it-channel-list it-dialog-ch-list" id="it-sched-ch-list" role="listbox" aria-label="定时计划渠道列表（可多选）"></div>
         </div>
-        <div class="it-field">
-          <label class="it-label" for="it-sched-model">模型</label>
-          <input class="it-input it-mono" id="it-sched-model" list="it-sched-model-datalist" required placeholder="模型名">
-          <datalist id="it-sched-model-datalist"></datalist>
+        <div class="it-field it-form-span-2">
+          <div class="it-field-label-row">
+            <label class="it-label" for="it-sched-model-input">模型 / 自定义模型</label>
+            <button type="button" class="it-link-btn" id="it-sched-load-models">刷新模型列表</button>
+          </div>
+          <input type="text" class="it-input it-mono" id="it-sched-model-input" placeholder="输入关键字筛选，或直接输入自定义模型名" autocomplete="off">
+          <div class="it-model-groups" id="it-sched-model-groups" hidden></div>
+          <div class="it-channel-list it-model-list it-dialog-model-list" id="it-sched-model-list" role="listbox" aria-label="定时计划模型列表"></div>
+          <div class="it-model-footer">
+            <span class="it-model-count" id="it-sched-model-count">未加载模型</span>
+            <div class="it-inline-actions">
+              <button type="button" class="it-link-btn" id="it-sched-model-showall" hidden>清空筛选</button>
+              <button type="button" class="it-link-btn" id="it-sched-model-more" hidden>加载更多</button>
+            </div>
+          </div>
+          <div class="it-model-warning" id="it-sched-model-warn" hidden></div>
         </div>
         <div class="it-field">
           <label class="it-label" for="it-sched-api">测试接口</label>
