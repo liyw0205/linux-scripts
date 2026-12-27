@@ -387,3 +387,44 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .it-interval-row input { width: 84px; min-width: 0; }
   .it-help-body { padding: 12px 14px 16px; font-size: 12.5px; }
 }
+
+/* Model selector box aligned with channel selector, group reuse filters, and failure diagnostics */
+.it-max-token-field { margin-bottom: 12px; }
+.it-model-list { max-height: 224px; min-height: 96px; margin-top: 7px; }
+.it-m-item { padding: 7px 9px; }
+.it-m-radio { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--it-border); flex: 0 0 auto; position: relative; background: var(--it-surface); }
+.it-m-item.selected .it-m-radio { border-color: var(--it-primary); }
+.it-m-item.selected .it-m-radio::after { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--it-primary); }
+.it-m-name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; line-height: 1.35; }
+.it-m-tag { flex: 0 0 auto; font-size: 10px; }
+.it-model-groups { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.it-mg-chip { border: 1px solid var(--it-border); background: var(--it-surface-2); color: var(--it-muted); border-radius: 6px; padding: 2px 8px; font-size: 11.5px; font-weight: 550; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.it-mg-chip:hover { border-color: var(--it-primary-border); color: var(--it-primary); }
+.it-mg-chip.active { background: var(--it-primary-soft); border-color: var(--it-primary-border); color: var(--it-primary); }
+.it-model-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 5px; min-height: 20px; flex-wrap: wrap; }
+.it-model-count { font-size: 11px; color: var(--it-muted); }
+.it-model-warning { margin-top: 7px; padding: 7px 9px; border: 1px solid var(--it-amber-border); background: var(--it-amber-bg); color: var(--it-amber); border-radius: 8px; font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.it-model-warning .it-link-btn { color: var(--it-amber); text-decoration: underline; }
+.it-m-status { padding: 14px 10px; text-align: center; color: var(--it-muted); font-size: 12px; }
+.it-m-status small { display: block; margin-top: 4px; font-size: 11px; opacity: .85; }
+.it-m-error-box { margin: 4px; padding: 9px 10px; border-radius: 8px; background: var(--it-red-bg); color: var(--it-red); border: 1px solid var(--it-red-border); font-size: 12px; }
+.it-m-error-box p { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.it-m-error-box small { display: block; margin-top: 6px; opacity: .9; font-size: 11px; }
+
+.it-err-brief { font-size: 11px; color: var(--it-red); max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.it-fail-card { border: 1px solid var(--it-red-border); background: var(--it-red-bg); border-radius: 10px; padding: 12px 14px; }
+.it-fail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; color: var(--it-red); }
+.it-fail-head strong { font-size: 14px; }
+.it-fail-advice { margin: 6px 0 8px; font-size: 12.5px; color: var(--it-text); line-height: 1.55; }
+.it-fail-msg { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: var(--it-surface); border: 1px solid var(--it-border); border-radius: 7px; padding: 8px 10px; overflow-wrap: anywhere; word-break: break-word; max-height: 160px; overflow: auto; }
+.it-raw-err { margin-top: 7px; font-size: 11.5px; color: var(--it-muted); }
+.it-raw-err summary { cursor: pointer; }
+.it-raw-err pre { white-space: pre-wrap; word-break: break-all; background: var(--it-surface); padding: 8px; border-radius: 6px; max-height: 200px; overflow: auto; font-size: 11px; color: var(--it-text); border: 1px solid var(--it-border); }
+.it-fail-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
+
+@media (max-width: 760px) {
+  .it-err-brief { max-width: 100%; white-space: normal; }
+  .it-td-verdict { align-items: flex-end; }
+  .it-model-list { max-height: 200px; }
+  .it-fail-actions .it-btn { padding: 6px 10px; }
+}

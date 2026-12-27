@@ -14,7 +14,8 @@
 ## 工作原理与数据存储
 
 - 渠道即 Sub2API 的账号（`accounts` 表）。页面列出全部未删除账号，无论 `status` 是否为 `active`、`schedulable` 是否为真都可以选择测试。
-- 请求绕过 Sub2API 流量调度器，直接使用账号自身的 `credentials.base_url`、密钥与代理向上游发起测试，同时支持按账号 `credentials.model_mapping` 映射模型名（可关闭）。
+- 请求绕过 Sub2API 流量调度器，直接使用账号自身的 `credentials.base_url`、密钥与代理向上游发起测试；按所选模型名原样发送，**不使用** Sub2API 的 `model_mapping` 模型映射。
+- 模型列表优先直连渠道自身的 `/models` 接口（失败或为空时才回退 Sub2API 备用目录并明确提示），不使用 `model_mapping` 键名。界面与渠道选择框一致，支持输入实时筛选、模型系列分组与有效 Sub2API 分组复用筛选、大量模型分批加载（每批 50 个），以及模型接口失败重试与测试失败诊断/一键换接口重试。
 - 测试任务提交后立即返回任务 ID 并进入后台 worker 队列（默认 4 个并发，可用 `SUB2API_INTEL_TEST_WORKERS` 调整）。关闭页面后任务仍继续运行，历史保存在 `/root/sub2api-manual/intel-test/data/intel_test.db`，重复部署或执行 `--remove` 均不会删除该数据库。
 - 定时计划保存在同一 SQLite 数据库中，由后台调度线程按设定间隔执行；若上一次同一计划仍在运行则跳过本次，避免堆积。
 

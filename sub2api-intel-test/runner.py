@@ -555,11 +555,9 @@ def run_upstream_test(
 ) -> dict[str, Any]:
     """Execute one test synchronously (called inside a worker thread)."""
     creds = account.get("credentials") if isinstance(account.get("credentials"), dict) else {}
-    mapping = creds.get("model_mapping") if isinstance(creds.get("model_mapping"), dict) else {}
-    apply_mapping = account.get("_apply_mapping", True)
+    # Intelligence tests always send the selected model name verbatim to the channel's upstream;
+    # Sub2API model_mapping is intentionally NOT applied on this page.
     upstream_model = model
-    if apply_mapping and isinstance(mapping.get(model), str) and mapping.get(model).strip():
-        upstream_model = mapping[model].strip()
 
     base_url = str(creds.get("base_url") or "").strip()
     platform = str(account.get("platform") or "openai").lower()
@@ -618,7 +616,7 @@ def run_upstream_test(
                     else:
                         msg = raw_err
                 except ValueError:
-                    msg = raw_err
+                    msg = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw_err)).strip()
                 msg = (msg or "").strip()[:1500]
                 raise UpstreamFailure(f"HTTP {status}: {msg or '上游请求失败'}", status)
 

@@ -67,12 +67,20 @@
           <div class="it-field">
             <div class="it-field-label-row">
               <label class="it-label" for="it-model-input">2. 渠道模型 / 自定义模型</label>
-              <button type="button" class="it-link-btn" id="it-load-models-btn">加载渠道模型</button>
+              <button type="button" class="it-link-btn" id="it-load-models-btn">刷新模型列表</button>
             </div>
-            <input type="text" class="it-input it-mono" id="it-model-input" list="it-model-datalist" placeholder="选择或输入模型名，如 gpt-6.3-astra" autocomplete="off">
-            <datalist id="it-model-datalist"></datalist>
-            <div class="it-model-chips" id="it-model-chips"></div>
-            <p class="it-hint" id="it-model-hint">选择 1 个渠道后自动加载该渠道可用模型，也可直接输入自定义模型名。</p>
+            <input type="text" class="it-input it-mono" id="it-model-input" placeholder="输入关键字筛选下方模型，或直接输入自定义模型名" autocomplete="off">
+            <div class="it-model-groups" id="it-model-groups" hidden></div>
+            <div class="it-channel-list it-model-list" id="it-model-list" role="listbox" aria-label="模型列表（单选）"></div>
+            <div class="it-model-footer">
+              <span class="it-model-count" id="it-model-count">未加载模型</span>
+              <div class="it-inline-actions">
+                <button type="button" class="it-link-btn" id="it-model-showall-btn" hidden>清空筛选</button>
+                <button type="button" class="it-link-btn" id="it-model-more-btn" hidden>加载更多</button>
+              </div>
+            </div>
+            <div class="it-model-warning" id="it-model-warning" hidden></div>
+            <p class="it-hint" id="it-model-hint">勾选渠道后加载该渠道自身的模型接口列表（不使用模型映射）；也可直接输入模型名测试。</p>
           </div>
 
           <div class="it-field">
@@ -97,15 +105,17 @@
             <textarea class="it-textarea it-mono" id="it-prompt-input" rows="4" placeholder="输入测试提示词…"></textarea>
           </div>
 
-          <div class="it-options-row">
-            <div>
+          <div class="it-field it-max-token-field">
+            <div class="it-field-label-row">
               <label class="it-label-sm" for="it-max-tokens">最大输出 Token</label>
-              <input type="number" class="it-input" id="it-max-tokens" value="8192" min="256" max="32768" step="512">
+              <div class="it-inline-actions">
+                <button type="button" class="it-link-btn" data-tokens-preset="4096">4K</button>
+                <button type="button" class="it-link-btn" data-tokens-preset="8192">8K</button>
+                <button type="button" class="it-link-btn" data-tokens-preset="16384">16K</button>
+                <button type="button" class="it-link-btn" data-tokens-preset="32768">32K</button>
+              </div>
             </div>
-            <label class="it-check-label it-check-bottom" title="若渠道配置了模型映射（model_mapping），请求上游时使用映射后的真实模型名">
-              <input type="checkbox" id="it-apply-mapping" checked>
-              <span>应用渠道模型映射</span>
-            </label>
+            <input type="number" class="it-input" id="it-max-tokens" value="8192" min="256" max="32768" step="512" aria-label="最大输出 Token（避免长代码被截断）">
           </div>
 
           <button type="button" class="it-btn it-btn-primary it-btn-block it-btn-lg" id="it-submit-btn">开始降智测试</button>

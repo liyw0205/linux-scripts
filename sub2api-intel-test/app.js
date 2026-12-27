@@ -73,7 +73,13 @@
     apiType: "auto",
     promptPreset: "ascii_pet",
     modelCache: {},
-    loadingModels: false,
+    modelData: { models: [], groups: [], warnings: [], source_label: "" },
+    modelGroup: "all",
+    modelQuery: "",
+    modelLimit: 50,
+    modelLoading: false,
+    modelLoadError: "",
+    modelReqSeq: 0,
     histChannel: "",
     histVerdict: "",
     histSource: "",
@@ -90,8 +96,8 @@
   [
     "it-live-summary", "it-updated", "it-refresh-btn", "it-help-btn", "it-error-banner", "it-toast",
     "it-selected-count", "it-channel-search", "it-channel-list", "it-select-visible-btn", "it-clear-selected-btn",
-    "it-model-input", "it-model-datalist", "it-model-chips", "it-model-hint", "it-load-models-btn",
-    "it-api-grid", "it-preset-select", "it-preset-hint", "it-prompt-input", "it-max-tokens", "it-apply-mapping",
+    "it-model-input", "it-model-groups", "it-model-list", "it-model-count", "it-model-more-btn", "it-model-showall-btn", "it-model-warning", "it-model-hint", "it-load-models-btn",
+    "it-api-grid", "it-preset-select", "it-preset-hint", "it-prompt-input", "it-max-tokens",
     "it-submit-btn", "it-reset-form-btn", "it-running-count", "it-running-list", "it-cancel-all-btn",
     "it-schedule-enabled-count", "it-schedule-list", "it-new-schedule-btn", "it-history-count", "it-history-body",
     "it-hist-channel-filter", "it-hist-verdict-filter", "it-hist-source-filter", "it-hist-search",
@@ -227,69 +233,255 @@
       return '<div class="it-ch-item' + (sel ? " selected" : "") + '" data-ch-id="' + c.id + '" role="option" aria-selected="' + (sel ? "true" : "false") + '" tabindex="0">' +
         '<input type="checkbox" class="it-ch-check" data-ch-check="' + c.id + '"' + (sel ? " checked" : "") + ' tabindex="-1" aria-label="选择 ' + esc(c.name) + '">' +
         '<div class="it-ch-main"><div class="it-ch-name"><span>' + esc(c.name) + '</span><span class="it-ch-id">#' + c.id + "</span></div>" +
-        '<div class="it-ch-meta"><span>' + esc(c.platform || "-") + "</span>" + (c.has_mapping ? "<span>映射 " + c.mapping_count + "</span>" : "") + (c.has_proxy ? "<span>代理</span>" : "") + "</div></div>" +
+        '<div class="it-ch-meta"><span>' + esc(c.platform || "-") + "</span>" + (c.has_proxy ? "<span>代理</span>" : "") + "</div></div>" +
         '<div class="it-ch-tags"><span class="it-badge it-badge-' + esc(c.status_tone) + '">' + esc(c.status_label) + "</span></div></div>";
     }).join("");
   }
 
   function onSelectionChanged() {
+    state.modelGroup = "all";
+    state.modelLimit = 50;
+    state.modelQuery = el["it-model-input"].value.trim();
     renderChannels();
+    renderModelGroups();
+    renderModelBox();
     var ids = Array.from(state.selected);
-    if (ids.length === 1) {
+    if (ids.length) {
       loadModelsForChannels(ids, false);
-    } else if (ids.length === 0) {
-      el["it-model-hint"].textContent = "未选择渠道时可直接输入自定义模型名；选中 1 个或多个渠道后会自动整理候选模型。";
-      renderModelDatalist([]);
+    } else {
+      state.modelData = { models: [], groups: [], warnings: [], source_label: "" };
+      state.modelLoadError = "";
+      el["it-model-hint"].textContent = "未勾选渠道：可直接在上方输入自定义模型名，或先勾选渠道自动加载模型列表。";
+      renderModelGroups();
+      renderModelBox();
     }
   }
 
-  function renderModelDatalist(models) {
-    var cur = el["it-model-input"].value.trim();
-    el["it-model-datalist"].innerHTML = models.map(function (m) { return '<option value="' + esc(m) + '"></option>'; }).join("");
-    var nonImg = models.filter(function (m) { return !/image|tts|whisper|embedding|dall-e|moderation/i.test(m); });
-    var picks = (nonImg.length ? nonImg : models).slice(0, 8);
-    el["it-model-chips"].innerHTML = picks.map(function (m) {
-      return '<button type="button" class="it-model-chip' + (cur === m ? " active" : "") + '" data-pick-model="' + esc(m) + '" title="' + esc(m) + '">' + esc(m) + "</button>";
+  function groupMatchesModel(g, m) {
+    var low = m.toLowerCase();
+    if (g.models && g.models.length) {
+      return g.models.some(function (gm) { return gm.toLowerCase() === low; });
+    }
+    if (g.scopes && g.scopes.length) {
+      return g.scopes.some(function (sc) {
+        var key = String(sc).toLowerCase().replace(/_(text|image|video)$/, "");
+        return key.length >= 2 && low.indexOf(key) !== -1;
+      });
+    }
+    return true;
+  }
+
+  function isMediaModel(m) {
+    return /image|dall-e|flux|sdxl|midjourney|tts|whisper|embedding|moderation|bge-|rerank/i.test(m);
+  }
+
+  function detectModelFamily(m) {
+    var base = m.toLowerCase().split("/").pop();
+    if (/^(gpt|chatgpt|o1|o3|o4|codex)/.test(base)) return "GPT";
+    if (base.indexOf("claude") === 0) return "Claude";
+    if (base.indexOf("gemini") === 0) return "Gemini";
+    if (base.indexOf("glm") === 0) return "GLM";
+    if (base.indexOf("deepseek") === 0) return "DeepSeek";
+    if (base.indexOf("qwen") === 0 || base.indexOf("qwq") === 0) return "Qwen";
+    if (base.indexOf("grok") === 0) return "Grok";
+    if (base.indexOf("kimi") === 0 || base.indexOf("moonshot") === 0) return "Kimi";
+    if (base.indexOf("doubao") === 0 || base.indexOf("seed-") === 0) return "Doubao";
+    if (base.indexOf("llama") === 0) return "Llama";
+    return "其他";
+  }
+
+  function availableFilterGroups() {
+    var models = state.modelData.models || [];
+    var chips = [];
+    if (models.length >= 12) {
+      var famCounts = {};
+      models.forEach(function (m) {
+        var f = detectModelFamily(m);
+        famCounts[f] = (famCounts[f] || 0) + 1;
+      });
+      var families = Object.keys(famCounts).filter(function (f) { return f !== "其他" && famCounts[f] >= 2; });
+      var order = ["GPT", "Claude", "Gemini", "GLM", "DeepSeek", "Qwen", "Grok", "Kimi", "Doubao", "Llama"];
+      families.sort(function (a, b) {
+        var ia = order.indexOf(a), ib = order.indexOf(b);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || famCounts[b] - famCounts[a];
+      });
+      families.slice(0, 7).forEach(function (f) {
+        chips.push({ key: "fam:" + f, label: f, count: famCounts[f], title: "按模型系列 " + f + " 快速分组筛选" });
+      });
+    }
+    // Reuse Sub2API groups only when they actually overlap with channel's models (skip empty template groups).
+    (state.modelData.groups || []).forEach(function (g) {
+      var cnt = models.filter(function (m) { return groupMatchesModel(g, m); }).length;
+      if (cnt > 0) chips.push({ key: "grp:" + g.name, label: "分组·" + g.name, count: cnt, title: "复用 Sub2API 分组「" + g.name + "」的模型范围" });
+    });
+    return chips;
+  }
+
+  function renderModelGroups() {
+    var models = state.modelData.models || [];
+    var chips = availableFilterGroups();
+    if (!chips.length || models.length < 8) {
+      el["it-model-groups"].hidden = true;
+      el["it-model-groups"].innerHTML = "";
+      return;
+    }
+    el["it-model-groups"].hidden = false;
+    var html = '<button type="button" class="it-mg-chip' + (state.modelGroup === "all" ? " active" : "") + '" data-mgroup="all">全部 ' + models.length + "</button>";
+    html += chips.map(function (c) {
+      var active = state.modelGroup === c.key;
+      return '<button type="button" class="it-mg-chip' + (active ? " active" : "") + '" data-mgroup="' + esc(c.key) + '" title="' + esc(c.title) + '">' +
+        esc(c.label) + " " + c.count + "</button>";
     }).join("");
+    el["it-model-groups"].innerHTML = html;
+  }
+
+  function renderModelBox() {
+    var box = el["it-model-list"];
+    if (state.modelLoading) {
+      box.innerHTML = '<div class="it-m-status">正在请求所选渠道的模型接口…</div>';
+      el["it-model-count"].textContent = "加载中";
+      el["it-model-more-btn"].hidden = true;
+      el["it-model-showall-btn"].hidden = true;
+      el["it-model-warning"].hidden = true;
+      return;
+    }
+
+    var allModels = state.modelData.models || [];
+    var rawInput = el["it-model-input"].value.trim();
+    var groupList = allModels;
+    if (state.modelGroup !== "all") {
+      if (state.modelGroup.indexOf("fam:") === 0) {
+        var fam = state.modelGroup.slice(4);
+        groupList = groupList.filter(function (m) { return detectModelFamily(m) === fam; });
+      } else if (state.modelGroup.indexOf("grp:") === 0) {
+        var gname = state.modelGroup.slice(4);
+        var g = (state.modelData.groups || []).find(function (item) { return item.name === gname; });
+        if (g) groupList = groupList.filter(function (m) { return groupMatchesModel(g, m); });
+      }
+    }
+    var q = state.modelQuery.toLowerCase();
+    var matched = q ? groupList.filter(function (m) { return m.toLowerCase().indexOf(q) !== -1; }) : groupList;
+    var total = matched.length;
+    var shown = matched.slice(0, state.modelLimit);
+
+    var parts = [];
+    shown.forEach(function (m) {
+      var selected = rawInput === m;
+      parts.push('<div class="it-ch-item it-m-item' + (selected ? " selected" : "") + '" data-pick-model="' + esc(m) + '" role="option" aria-selected="' + (selected ? "true" : "false") + '" title="' + esc(m) + '">' +
+        '<span class="it-m-radio"></span><div class="it-ch-main"><div class="it-m-name">' + esc(m) + "</div></div>" +
+        (isMediaModel(m) ? '<span class="it-badge it-badge-muted it-m-tag">媒体/向量</span>' : "") + "</div>");
+    });
+
+    var customVisible = rawInput && !allModels.some(function (m) { return m === rawInput; });
+    if (customVisible) {
+      parts.unshift('<div class="it-ch-item it-m-item it-m-custom selected" data-pick-model="' + esc(rawInput) + '" title="当前输入未在列表中，将直接以此自定义模型名测试">' +
+        '<span class="it-m-radio"></span><div class="it-ch-main"><div class="it-m-name">使用自定义模型：' + esc(rawInput) + '</div></div><span class="it-badge it-badge-primary it-m-tag">自定义</span></div>');
+    }
+
+    if (state.modelLoadError) {
+      parts.unshift('<div class="it-m-error-box"><strong>模型列表加载失败</strong><p>' + esc(state.modelLoadError) + "</p>" +
+        '<button type="button" class="it-btn it-btn-xs" data-retry-models="1">重试加载</button>' +
+        '<small>你仍可在上方直接输入模型名后提交测试</small></div>');
+    } else if (!parts.length) {
+      if (q && allModels.length) {
+        parts.push('<div class="it-m-status">没有匹配「' + esc(state.modelQuery) + '」的列表模型<small>可直接点击上方按钮使用自定义模型，或清空筛选</small></div>');
+      } else if (state.selected.size) {
+        parts.push('<div class="it-m-status">暂无可自动展示的模型<small>可直接在上方输入渠道支持的模型名进行测试</small></div>');
+      } else {
+        parts.push('<div class="it-m-status">勾选渠道后自动加载模型列表<small>也可直接在上方输入自定义模型名</small></div>');
+      }
+    }
+
+    box.innerHTML = parts.join("");
+    el["it-model-count"].textContent = (q || state.modelGroup !== "all" ? "匹配 " : "") + total + " 个模型" + (total > shown.length ? "（已显示 " + shown.length + "）" : "");
+    el["it-model-more-btn"].hidden = !(total > state.modelLimit);
+    if (total > state.modelLimit) el["it-model-more-btn"].textContent = "加载更多（还有 " + (total - shown.length) + " 个）";
+    el["it-model-showall-btn"].hidden = !(q || state.modelGroup !== "all");
+
+    var warns = state.modelData.warnings || [];
+    var warnBox = el["it-model-warning"];
+    if (warns.length) {
+      warnBox.hidden = false;
+      warnBox.innerHTML = warns.map(function (w) { return "<div>⚠ " + esc(w) + "</div>"; }).join("") +
+        '<div style="margin-top:4px"><button type="button" class="it-link-btn" data-retry-models="1">重新请求渠道模型接口</button></div>';
+    } else {
+      warnBox.hidden = true;
+      warnBox.innerHTML = "";
+    }
+
+  }
+
+  function scrollSelectedIntoView() {
+    var box = el["it-model-list"];
+    var selRow = box.querySelector(".it-m-item.selected");
+    if (!selRow) return;
+    var rTop = selRow.offsetTop, rBot = rTop + selRow.offsetHeight;
+    if (rTop < box.scrollTop) box.scrollTop = Math.max(0, rTop - 8);
+    else if (rBot > box.scrollTop + box.clientHeight) box.scrollTop = rBot - box.clientHeight + 8;
   }
 
   function loadModelsForChannels(ids, force) {
-    if (!ids.length || state.loadingModels) return;
-    state.loadingModels = true;
+    if (!ids.length) return;
+    var seq = ++state.modelReqSeq;
+    state.modelLoading = true;
+    state.modelLoadError = "";
     el["it-load-models-btn"].textContent = "加载中…";
+    renderModelBox();
     var slice = ids.slice(0, 8);
     Promise.all(slice.map(function (cid) {
       if (!force && state.modelCache[cid]) return Promise.resolve(state.modelCache[cid]);
       return api("/channels/" + cid + "/models" + (force ? "?force=1" : "")).then(function (res) {
         state.modelCache[cid] = res;
         return res;
-      }).catch(function () { return { models: [], mapping: {} }; });
+      }).catch(function (err) {
+        var chObj = state.channels.find(function (c) { return c.id === cid; });
+        return { models: [], groups: [], warnings: [], source_label: "", __error: "渠道 " + (chObj ? chObj.name : ("#" + cid)) + "：" + (err.message || "请求失败") };
+      });
     })).then(function (results) {
-      var sets = results.map(function (r) { return new Set(r.models || []); });
-      var union = [];
-      var seen = {};
+      if (seq !== state.modelReqSeq) return;
+      var seen = Object.create(null), models = [], groupMap = Object.create(null), groupOrder = [], warnings = [], hardErrors = [];
       results.forEach(function (r) {
         (r.models || []).forEach(function (m) {
-          if (!seen[m]) { seen[m] = 1; union.push(m); }
+          if (!seen[m]) { seen[m] = 1; models.push(m); }
         });
+        (r.groups || []).forEach(function (g) {
+          if (!groupMap[g.name]) {
+            groupMap[g.name] = { name: g.name, models: (g.models || []).slice(), scopes: (g.scopes || []).slice() };
+            groupOrder.push(g.name);
+          } else {
+            var existing = groupMap[g.name];
+            (g.models || []).forEach(function (gm) { if (existing.models.indexOf(gm) === -1) existing.models.push(gm); });
+            (g.scopes || []).forEach(function (sc) { if (existing.scopes.indexOf(sc) === -1) existing.scopes.push(sc); });
+          }
+        });
+        (r.warnings || []).forEach(function (w) {
+          var txt = slice.length > 1 && r.__channel_name ? "[" + r.__channel_name + "] " + w : w;
+          if (warnings.indexOf(txt) === -1) warnings.push(txt);
+        });
+        if (r.__error) hardErrors.push(r.__error);
       });
-      var finalModels = union;
-      if (sets.length > 1) {
-        var inter = union.filter(function (m) { return sets.every(function (s) { return s.has(m); }); });
-        finalModels = inter.length ? inter : union;
+      var groups = groupOrder.map(function (k) { return groupMap[k]; });
+      var sourceLabel = slice.length === 1 ? (results[0].source_label || "渠道模型接口") : ("合并所选 " + slice.length + " 个渠道模型（去重）");
+      if (hardErrors.length && hardErrors.length === results.length) {
+        state.modelLoadError = hardErrors.join("；");
+      } else {
+        state.modelLoadError = "";
+        hardErrors.forEach(function (e) { warnings.push("部分模型源加载失败：" + e); });
       }
-      renderModelDatalist(finalModels);
-      if (!el["it-model-input"].value.trim() && finalModels.length) {
-        el["it-model-input"].value = finalModels[0];
+      state.modelData = { models: models, groups: groups, warnings: warnings, source_label: sourceLabel };
+      if (!el["it-model-input"].value.trim() && models.length) {
+        el["it-model-input"].value = models[0];
+        state.modelQuery = "";
       }
-      var tip = ids.length > 1
-        ? "已从所选 " + ids.length + " 个渠道中整理出 " + finalModels.length + " 个候选模型（优先共同可用模型）；也可自由输入自定义模型。"
-        : "已加载该渠道 " + finalModels.length + " 个候选模型；输入框支持任意自定义模型名。";
-      if (ids.length > slice.length) tip += "（模型列表最多同时汇总前 8 个所选渠道）";
-      el["it-model-hint"].textContent = tip;
+      el["it-model-hint"].textContent = "模型来源：" + sourceLabel + " · 请求时按输入的模型名原样发送（不使用 Sub2API 模型映射）。";
+      renderModelGroups();
+      renderModelBox();
     }).finally(function () {
-      state.loadingModels = false;
-      el["it-load-models-btn"].textContent = "加载渠道模型";
+      if (seq === state.modelReqSeq) {
+        state.modelLoading = false;
+        el["it-load-models-btn"].textContent = "刷新模型列表";
+        renderModelBox();
+      }
     });
   }
 
@@ -329,7 +521,7 @@
         ? '<span class="it-badge it-badge-running">生成中</span>'
         : '<span class="it-badge it-badge-neutral it-badge-queued">排队中</span>';
       var elapsed = Math.max(0, nowSec - (j.started_at || j.created_at));
-      var mapped = j.upstream_model && j.upstream_model !== j.requested_model ? "<span>→ " + esc(j.upstream_model) + "</span>" : "";
+      var mapped = "";
       return '<div class="it-run-item' + (running ? " running" : "") + '" data-running-id="' + esc(j.id) + '">' +
         '<div class="it-run-main"><div class="it-run-title">' + stBadge + '<span class="it-run-ch">' + esc(j.channel_name) + '</span>' +
         '<span class="it-run-model">' + esc(j.requested_model) + "</span>" + mapped + "</div>" +
@@ -424,11 +616,10 @@
       return "<tr>" +
         '<td data-label="时间" style="white-space:nowrap">' + esc(fmtTime(j.finished_at || j.created_at)) + "</td>" +
         '<td data-label="渠道"><div class="it-td-box"><strong>' + esc(j.channel_name) + '</strong><span class="it-cell-sub">#' + j.channel_id + '</span></div></td>' +
-        '<td data-label="模型"><div class="it-td-box"><span class="it-model-cell" title="' + esc(j.requested_model) + '">' + esc(j.requested_model) + '</span>' +
-        (j.upstream_model && j.upstream_model !== j.requested_model ? '<span class="it-cell-sub" title="' + esc(j.upstream_model) + '">→ ' + esc(j.upstream_model) + '</span>' : '') + '</div></td>' +
+        '<td data-label="模型"><div class="it-td-box"><span class="it-model-cell" title="' + esc(j.requested_model) + '">' + esc(j.requested_model) + "</span></div></td>" +
         '<td data-label="接口">' + esc(API_LABELS[j.resolved_api_type || j.api_type] || j.api_type) + '</td>' +
         '<td data-label="提示词/来源"><div class="it-td-box"><span>' + esc(promptLabel(j)) + '</span>' + srcBadge + '</div></td>' +
-        '<td data-label="启发式初判">' + verdictBadge(j.verdict) + '</td>' +
+        '<td data-label="启发式初判"><div class="it-td-box it-td-verdict">' + verdictBadge(j.verdict) + (j.status === 'failed' && j.error ? '<span class="it-err-brief" title="' + esc(cleanErrorText(j.error).slice(0, 400)) + '">' + esc(shortErrorSummary(j)) + '</span>' : '') + '</div></td>' +
         '<td data-label="耗时/规模"><div class="it-td-box">' + (j.status === 'failed' ? '<span class="it-danger-text">失败</span>' : j.status === 'cancelled' ? '已取消' : fmtDuration(j.duration_ms)) + '<span class="it-cell-sub">' + esc(scale) + '</span></div></td>' +
         '<td data-label="人工评级">' + manualBadge(j.manual_rating) + "</td>" +
         '<td data-label="操作"><div class="it-row-actions">' +
@@ -512,6 +703,91 @@
     });
   }
 
+  function stripHtmlTags(s) {
+    return String(s || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  }
+
+  function cleanErrorText(err) {
+    var lines = String(err || "").split(/\n+/).map(function (l) { return l.trim(); }).filter(Boolean);
+    var cleaned = lines.map(function (l) { return stripHtmlTags(l); }).filter(Boolean);
+    return cleaned.join("\n").slice(0, 4000) || "未知错误";
+  }
+
+  function shortErrorSummary(j) {
+    var c = cleanErrorText(j.error);
+    var firstLine = c.split("\n")[0] || c;
+    firstLine = firstLine.replace(/^\[[^\]]+\]\s*/, "");
+    var m = firstLine.match(/^HTTP\s+(\d{3})[:：]?\s*/i);
+    var st = m ? ("HTTP " + m[1]) : (j.http_status ? ("HTTP " + j.http_status) : "");
+    if (m) firstLine = firstLine.slice(m[0].length);
+    if (st) firstLine = st + " · " + firstLine;
+    return firstLine.length > 42 ? firstLine.slice(0, 42) + "…" : firstLine;
+  }
+
+  function diagnoseFailure(j) {
+    var err = cleanErrorText(j.error).toLowerCase();
+    var st = Number(j.http_status || 0);
+    if (st === 401 || st === 403 || /unauthorized|invalid.*(?:api[_ -]?key|key)|authentication|forbidden|authorization required/.test(err)) {
+      return {
+        title: "鉴权失败（非模型降智）",
+        advice: "该渠道密钥无效、过期，或没有访问当前模型/接口的权限。本页直接使用渠道自身的凭据请求上游，请先核对渠道密钥与权限。",
+        quick: true
+      };
+    }
+    if (st === 429 || /rate limit|ratelimit|quota|insufficient.*balance|余额不足|额度/.test(err)) {
+      return {
+        title: "上游限流或额度不足",
+        advice: "触发上游频率限制、并发限制或额度/余额不足。可稍后重试，或换一个模型/接口测试。",
+        quick: true
+      };
+    }
+    if (st === 404 || /model.*(?:not found|not available|is not supported|service info|not exist)|模型.*(?:不存在|不可用|未找到|不支持|无权限)|no such model|model_not_found/.test(err)) {
+      return {
+        title: "模型不存在或当前渠道未开放",
+        advice: "上游不识别当前发送的模型名（本页不做模型映射，按你选择的模型名原样发送）。建议在模型列表选择其他模型或直接输入该上游支持的模型名。",
+        quick: true
+      };
+    }
+    if (st === 400 || /chat\/completions|responses|not support|unsupported|invalid_request/.test(err)) {
+      return {
+        title: "接口或请求格式不兼容",
+        advice: "该上游可能只开放部分接口（例如仅支持 Responses 或仅支持 Chat Completions）。可在下方一键换接口重测。",
+        quick: true
+      };
+    }
+    if (/timeout|timed out|超时|dial tcp|no such host|network|connection refused|socket|bad gateway|service unavailable/.test(err) || (st >= 502 && st !== 503)) {
+      return {
+        title: "网络连接异常或上游超时",
+        advice: "可能是服务器直连该上游网络不通、DNS 解析失败、需要走代理或上游响应超时。请检查该渠道的 base_url 与代理配置后重试。",
+        quick: false
+      };
+    }
+    if (st === 503 || st >= 500) {
+      return { title: "上游服务异常（HTTP " + st + "）", advice: "上游返回服务端错误，可能是中转站故障或模型暂时无可用节点。可稍后重试或更换接口。", quick: true };
+    }
+    return {
+      title: "测试请求失败",
+      advice: "上游未返回可用模型结果，详细原因见下方报错信息。失败任务不代表模型智力下降，可修正参数后重测。",
+      quick: true
+    };
+  }
+
+  function failureCardHtml(j) {
+    var d = diagnoseFailure(j);
+    var clean = cleanErrorText(j.error);
+    return '<div class="it-fail-card">' +
+      '<div class="it-fail-head"><strong>' + esc(d.title) + '</strong><span class="it-badge it-badge-error">请求失败</span></div>' +
+      '<p class="it-fail-advice">' + esc(d.advice) + '</p>' +
+      '<div class="it-fail-msg">' + esc(clean.split("\n")[0] || clean).slice(0, 600) + '</div>' +
+      (clean.length > (clean.split("\n")[0] || "").length || clean.length > 600
+        ? '<details class="it-raw-err"><summary>查看完整原始报错</summary><pre>' + esc(clean) + "</pre></details>" : "") +
+      '<div class="it-fail-actions">' +
+      '<button type="button" class="it-btn it-btn-xs" data-retry-job-type="same">原参数重试</button>' +
+      (d.quick && j.api_type !== "chat_completions" ? '<button type="button" class="it-btn it-btn-xs it-btn-secondary" data-retry-job-type="chat_completions">换 Chat Completions 重测</button>' : "") +
+      (d.quick && j.api_type !== "responses" ? '<button type="button" class="it-btn it-btn-xs it-btn-secondary" data-retry-job-type="responses">换 Responses 重测</button>' : "") +
+      "</div></div>";
+  }
+
   function renderDetail() {
     var j = state.detailJob;
     if (!j) return;
@@ -560,7 +836,7 @@
 
     var flagsHtml = (j.verdict && j.verdict.flags && j.verdict.flags.length)
       ? '<ul class="it-verdict-flags">' + j.verdict.flags.map(function (f) { return "<li>" + esc(f) + "</li>"; }).join("") + "</ul>" : "";
-    var errHtml = j.error ? '<div class="it-alert it-alert-danger" style="margin-bottom:0;white-space:pre-wrap">' + esc(j.error) + "</div>" : "";
+    var errHtml = (j.status === "failed" || j.error) ? failureCardHtml(j) : "";
     var usage = j.usage || {};
 
     el["it-detail-body"].innerHTML =
@@ -591,8 +867,7 @@
       '<p class="it-hint" style="margin-top:6px">' + esc((j.verdict && j.verdict.summary) || "") + "</p>" + flagsHtml +
       "</div>" +
       '<div class="it-side-box"><h3>请求与结果信息</h3><dl class="it-meta-list">' +
-      "<dt>请求模型</dt><dd>" + esc(j.requested_model) + "</dd>" +
-      "<dt>上游模型</dt><dd>" + esc(j.upstream_model || j.requested_model) + "</dd>" +
+      "<dt>发送模型</dt><dd>" + esc(j.requested_model) + "</dd>" +
       "<dt>接口</dt><dd>" + esc(j.api_type) + (j.resolved_api_type && j.resolved_api_type !== j.api_type ? " → " + esc(j.resolved_api_type) : "") + "</dd>" +
       "<dt>HTTP 状态</dt><dd>" + esc(j.http_status || "-") + "</dd>" +
       "<dt>工具调用</dt><dd>" + (j.tool_called ? "有（违反禁工具约束）" : "无") + "</dd>" +
@@ -776,21 +1051,53 @@
     onSelectionChanged();
   });
 
-  el["it-model-input"].addEventListener("input", function () {
-    var cur = el["it-model-input"].value.trim();
-    el["it-model-chips"].querySelectorAll("[data-pick-model]").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-pick-model") === cur);
-    });
+  el["it-model-input"].addEventListener("input", function (e) {
+    state.modelQuery = e.target.value.trim();
+    state.modelLimit = 50;
+    renderModelBox();
   });
-  el["it-model-chips"].addEventListener("click", function (e) {
-    var btn = e.target.closest("[data-pick-model]");
+  el["it-model-groups"].addEventListener("click", function (e) {
+    var btn = e.target.closest("[data-mgroup]");
     if (!btn) return;
-    el["it-model-input"].value = btn.getAttribute("data-pick-model");
+    state.modelGroup = btn.getAttribute("data-mgroup");
+    state.modelLimit = 50;
+    renderModelGroups();
+    renderModelBox();
+  });
+  el["it-model-list"].addEventListener("click", function (e) {
+    if (e.target.closest("[data-retry-models]")) {
+      var idsR = Array.from(state.selected);
+      if (idsR.length) loadModelsForChannels(idsR, true);
+      return;
+    }
+    var item = e.target.closest("[data-pick-model]");
+    if (!item) return;
+    el["it-model-input"].value = item.getAttribute("data-pick-model");
+    state.modelQuery = "";
+    renderModelBox();
+    scrollSelectedIntoView();
+  });
+  el["it-model-more-btn"].addEventListener("click", function () {
+    state.modelLimit += 50;
+    renderModelBox();
+  });
+  el["it-model-showall-btn"].addEventListener("click", function () {
+    state.modelQuery = "";
+    state.modelGroup = "all";
+    state.modelLimit = 50;
+    renderModelGroups();
+    renderModelBox();
+    scrollSelectedIntoView();
   });
   el["it-load-models-btn"].addEventListener("click", function () {
     var ids = Array.from(state.selected);
     if (!ids.length) { showToast("请先勾选左侧至少一个渠道", true); return; }
     loadModelsForChannels(ids, true);
+  });
+  document.querySelectorAll("[data-tokens-preset]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      el["it-max-tokens"].value = b.getAttribute("data-tokens-preset");
+    });
   });
 
   el["it-api-grid"].addEventListener("click", function (e) {
@@ -822,8 +1129,7 @@
       api_type: state.apiType,
       prompt_preset: preset,
       prompt: promptText,
-      max_tokens: parseInt(el["it-max-tokens"].value, 10) || 8192,
-      apply_mapping: el["it-apply-mapping"].checked
+      max_tokens: parseInt(el["it-max-tokens"].value, 10) || 8192
     };
     el["it-submit-btn"].disabled = true;
     el["it-submit-btn"].textContent = "正在提交到后台队列…";
@@ -976,12 +1282,31 @@
       }
       return;
     }
+    var retryTypeBtn = e.target.closest("[data-retry-job-type]");
+    if (retryTypeBtn && state.detailJob) {
+      var rj = state.detailJob;
+      var rt = retryTypeBtn.getAttribute("data-retry-job-type");
+      var targetApi = rt === "same" ? rj.api_type : rt;
+      retryTypeBtn.disabled = true;
+      api("/jobs", { method: "POST", body: {
+        channel_id: rj.channel_id, model: rj.requested_model, api_type: targetApi,
+        prompt_preset: rj.prompt_preset, prompt: rj.prompt, max_tokens: rj.max_tokens
+      } }).then(function (res) {
+        var nid = res.jobs && res.jobs[0] && res.jobs[0].id;
+        showToast("已重新提交测试（接口：" + (API_LABELS[targetApi] || targetApi) + "）");
+        refreshOverview(true);
+        if (nid) openJobDetail(nid);
+      }).catch(function (err) {
+        showToast(err.message, true);
+      });
+      return;
+    }
     var rerunBtn = e.target.closest("[data-rerun-job]");
     if (rerunBtn && state.detailJob) {
       var j = state.detailJob;
       api("/jobs", { method: "POST", body: {
         channel_id: j.channel_id, model: j.requested_model, api_type: j.api_type,
-        prompt_preset: j.prompt_preset, prompt: j.prompt, max_tokens: j.max_tokens, apply_mapping: !!j.apply_mapping
+        prompt_preset: j.prompt_preset, prompt: j.prompt, max_tokens: j.max_tokens
       } }).then(function () {
         showToast("已重新提交到后台队列");
         el["it-detail-dialog"].close();

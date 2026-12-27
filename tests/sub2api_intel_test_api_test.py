@@ -155,7 +155,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("鹈鹕骑自行车", runner.PRESETS["pelican_svg"]["prompt"])
         self.assertIn("SVG", runner.PRESETS["pelican_classic"]["prompt"])
 
-    def test_responses_stream_and_mapping(self):
+    def test_responses_stream_verbatim_model_no_mapping(self):
         MockUpstreamHandler.calls.clear()
         updates = []
         result = runner.run_upstream_test(
@@ -164,13 +164,56 @@ class RunnerTests(unittest.TestCase):
         )
         self.assertTrue(result["ok"])
         self.assertEqual(result["output"], "宠 物 好了")
-        self.assertEqual(result["upstream_model"], "real-backend-model")
+        #降智测试不使用 Sub2API 的 model_mapping，模型名原样发送给上游。
+        self.assertEqual(result["upstream_model"], "alias-model")
         self.assertEqual(result["usage"]["output_tokens"], 12)
         self.assertIsNotNone(result["ttft_ms"])
         self.assertTrue(result["endpoint_url"].endswith("/v1/responses"))
-        self.assertEqual(MockUpstreamHandler.calls[-1]["body"]["model"], "real-backend-model")
+        self.assertEqual(MockUpstreamHandler.calls[-1]["body"]["model"], "alias-model")
         self.assertEqual(MockUpstreamHandler.calls[-1]["auth"], "Bearer sk-test-secret")
         self.assertTrue(updates)
+
+    def test_channel_models_uses_direct_interface_and_groups_no_mapping_keys(self):
+        fake_acc = {
+            "id": 12345, "name": "mock-ch", "platform": "openai",
+            "credentials": {"base_url": "https://example.test/v1", "api_key": "sk-x",
+                            "model_mapping": {"only-mapping-key": "real-upstream"}},
+        }
+        class FakeResp:
+            status = 200
+            def read(self, _n=None):
+                return json.dumps({"data": [{"id": "real-direct-1"}, {"id": "real-direct-2"}]}).encode()
+            def getheaders(self): return []
+            def close(self): pass
+        class FakeConn:
+            sock = None
+            def close(self): pass
+        class FakeHttp:
+            resp = FakeResp()
+            conn = FakeConn()
+
+        orig_fetch = server.fetch_account_raw
+        orig_open = runner._open_url
+        orig_srv_open = server._open_url
+        orig_groups = server.fetch_groups_for_channel
+        server.fetch_account_raw = lambda _cid: fake_acc
+        server._open_url = lambda *a, **k: FakeHttp()
+        server.fetch_groups_for_channel = lambda _cid: [{"id": 1, "name": "国模", "models": ["real-direct-2"], "scopes": []}]
+        server.MODEL_CACHE.clear()
+        try:
+            data = server.fetch_channel_models(12345, "Bearer tok", force=True)
+            self.assertIn("real-direct-1", data["models"])
+            self.assertIn("real-direct-2", data["models"])
+            self.assertNotIn("only-mapping-key", data["models"], "must not mix model_mapping keys into model list")
+            self.assertNotIn("real-upstream", data["models"])
+            self.assertEqual(data["groups"][0]["name"], "国模")
+            self.assertTrue(data["direct_ok"])
+        finally:
+            server.fetch_account_raw = orig_fetch
+            server._open_url = orig_srv_open
+            server.fetch_groups_for_channel = orig_groups
+            server.MODEL_CACHE.clear()
+
 
     def test_chat_and_messages_protocols(self):
         res_chat = runner.run_upstream_test(

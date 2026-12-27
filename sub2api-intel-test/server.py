@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     prompt_kind TEXT NOT NULL DEFAULT 'custom',
     prompt TEXT NOT NULL,
     max_tokens INTEGER NOT NULL DEFAULT 8192,
-    apply_mapping INTEGER NOT NULL DEFAULT 1,
+    apply_mapping INTEGER NOT NULL DEFAULT 0,
     source TEXT NOT NULL DEFAULT 'manual',
     schedule_id INTEGER,
     status TEXT NOT NULL,
@@ -358,8 +358,6 @@ def public_channel(acc: dict) -> dict:
         "status_label": label,
         "status_tone": tone,
         "base_url": str(creds.get("base_url") or ""),
-        "has_mapping": bool(mapping),
-        "mapping_count": len(mapping),
         "proxy_id": acc.get("proxy_id"),
         "has_proxy": bool(acc.get("proxy_id")),
         "has_api_key": bool(creds.get("api_key") or creds.get("access_token")),
@@ -429,7 +427,6 @@ def _run_worker_job(job_id: str) -> None:
         db_execute("UPDATE jobs SET status='failed', error=?, finished_at=? WHERE id=?", (err, time.time(), job_id))
         CANCEL_EVENTS.pop(job_id, None)
         return
-    account["_apply_mapping"] = bool(row["apply_mapping"])
 
     last_db_flush = [0.0]
 
@@ -562,7 +559,7 @@ def scheduler_loop() -> None:
                 job = enqueue_job(
                     account=account, model=sched["model"], api_type=sched["api_type"],
                     prompt_preset=preset_id, prompt=prompt, max_tokens=int(sched["max_tokens"]),
-                    apply_mapping=True, source="schedule", schedule_id=int(sched["id"]),
+                    apply_mapping=False, source="schedule", schedule_id=int(sched["id"]),
                 )
                 db_execute("UPDATE schedules SET last_job_id=? WHERE id=?", (job["id"], int(sched["id"])))
         except Exception as exc:  # noqa: BLE001
@@ -574,80 +571,188 @@ def scheduler_loop() -> None:
 # Model listing & token/preview signing helpers
 # ---------------------------------------------------------------------------
 
+def _brief_http_error(status: int, raw: str) -> str:
+    raw = (raw or "").strip()
+    msg = ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "")
+            elif isinstance(err, str):
+                msg = err
+            if not msg:
+                msg = str(parsed.get("message") or parsed.get("msg") or "")
+    except ValueError:
+        pass
+    if not msg:
+        msg = re.sub(r"<[^>]+>", " ", raw)
+        msg = re.sub(r"\s+", " ", msg).strip()
+    return (f"HTTP {status}" + (f"：{msg[:140]}" if msg else ""))[:220]
+
+
+def fetch_groups_for_channel(channel_id: int) -> list[dict]:
+    """Reuse Sub2API groups (分组) bound to this channel to organize/filter large model lists."""
+    try:
+        rows = pg_json_rows(
+            "SELECT row_to_json(t)::text FROM (SELECT g.id, g.name, g.platform, g.model_allowlist, g.supported_model_scopes "
+            "FROM account_groups ag JOIN groups g ON g.id = ag.group_id "
+            f"WHERE ag.account_id = {int(channel_id)} AND g.deleted_at IS NULL AND g.status = 'active' "
+            "ORDER BY g.id) t"
+        )
+    except Exception:
+        return []
+    groups = []
+    for row in rows:
+        allow = row.get("model_allowlist")
+        if isinstance(allow, str):
+            try:
+                allow = json.loads(allow)
+            except ValueError:
+                allow = {}
+        if isinstance(allow, list):
+            allow = {"models": allow}
+        allow = allow if isinstance(allow, dict) else {}
+        gmodels = [str(m).strip() for m in (allow.get("models") or []) if isinstance(m, str) and m.strip() and "*" not in m]
+        scopes = row.get("supported_model_scopes")
+        if isinstance(scopes, str):
+            try:
+                scopes = json.loads(scopes)
+            except ValueError:
+                scopes = []
+        scopes = [str(s) for s in (scopes or [])] if isinstance(scopes, list) else []
+        if gmodels or scopes:
+            groups.append({
+                "id": int(row["id"]),
+                "name": str(row.get("name") or f"分组{row['id']}"),
+                "platform": str(row.get("platform") or ""),
+                "models": gmodels,
+                "scopes": scopes,
+            })
+    return groups
+
+
 def fetch_channel_models(channel_id: int, auth_header: str, force: bool = False) -> dict:
+    """Load channel models from the channel's own /models interface (no Sub2API mapping keys mixed in).
+
+    Reuse Sub2API groups for filtering. Only if direct model interface fails or is empty, fall back to
+    Sub2API's admin model catalog and surface an explicit warning explaining the source.
+    """
+    now_mono = time.monotonic()
     if not force:
         with CACHE_LOCK:
             cached = MODEL_CACHE.get(channel_id)
-            if cached and cached[0] > time.monotonic():
+            if cached and cached[0] > now_mono:
                 return cached[1]
+
     account = fetch_account_raw(channel_id)
     if not account:
         raise RuntimeError("渠道不存在或已删除")
-    models: set[str] = set()
-    sources: list[str] = []
 
-    # 1. Sub2API's own admin model endpoint (respects account model capabilities).
-    req = urllib.request.Request(
-        f"{SUB2API_INTERNAL}/api/v1/admin/accounts/{channel_id}/models",
-        headers={"Authorization": auth_header, "Accept": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.load(resp)
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(data, list):
-                for item in data:
-                    mid = item.get("id") if isinstance(item, dict) else str(item)
-                    if isinstance(mid, str) and mid.strip() and "*" not in mid:
-                        models.add(mid.strip())
-            if models:
-                sources.append("sub2api")
-    except Exception:
-        pass
-
-    # 2. Direct upstream /models via account credentials and proxy.
     creds = account.get("credentials") if isinstance(account.get("credentials"), dict) else {}
     base_url = str(creds.get("base_url") or "").strip().rstrip("/")
     token = str(creds.get("api_key") or creds.get("access_token") or "").strip()
-    if base_url and token and len(models) < 120:
-        proxy = None
-        if account.get("proxy_protocol") and account.get("proxy_host") and account.get("proxy_port"):
-            proxy = {
-                "protocol": account.get("proxy_protocol"), "host": account.get("proxy_host"),
-                "port": account.get("proxy_port"), "username": account.get("proxy_username"),
-                "password": account.get("proxy_password"),
-            }
+    models: list[str] = []
+    seen: set[str] = set()
+    warnings: list[str] = []
+    source_label = ""
+
+    proxy = None
+    if account.get("proxy_protocol") and account.get("proxy_host") and account.get("proxy_port"):
+        proxy = {
+            "protocol": account.get("proxy_protocol"), "host": account.get("proxy_host"),
+            "port": account.get("proxy_port"), "username": account.get("proxy_username"),
+            "password": account.get("proxy_password"),
+        }
+
+    def add_model(mid) -> None:
+        if isinstance(mid, dict):
+            mid = mid.get("id") or mid.get("name") or ""
+        if isinstance(mid, str):
+            mid = mid.strip()
+            if mid and "*" not in mid and len(mid) <= 200 and mid not in seen:
+                seen.add(mid)
+                models.append(mid)
+
+    direct_err = ""
+    if base_url and token:
         models_url = (base_url if base_url.endswith("/models") else base_url + ("/models" if base_url.endswith("/v1") else "/v1/models"))
         try:
-            h = _open_url(models_url, "GET", {"Accept": "application/json", "Authorization": f"Bearer {token}"}, None, proxy, 8)
+            h = _open_url(models_url, "GET", {"Accept": "application/json", "Authorization": f"Bearer {token}"}, None, proxy, 10)
             try:
-                if h.resp.status == 200:
-                    body = json.loads(h.resp.read(8 * 1024 * 1024).decode("utf-8", "replace"))
-                    for item in body.get("data") or []:
-                        mid = item.get("id") if isinstance(item, dict) else str(item)
-                        if isinstance(mid, str) and mid.strip() and "*" not in mid:
-                            models.add(mid.strip())
-                    sources.append("upstream")
+                raw = h.resp.read(12 * 1024 * 1024).decode("utf-8", "replace")
+                if h.resp.status != 200:
+                    direct_err = _brief_http_error(h.resp.status, raw)
+                else:
+                    try:
+                        body = json.loads(raw)
+                    except ValueError:
+                        raise RuntimeError("渠道模型接口返回的不是 JSON")
+                    items = []
+                    if isinstance(body, list):
+                        items = body
+                    elif isinstance(body, dict):
+                        items = body.get("data") or body.get("models") or []
+                    for item in items:
+                        add_model(item)
+                    source_label = "渠道模型接口（直连）"
+                    if not models:
+                        warnings.append("渠道模型接口返回了 0 个模型")
             finally:
                 h.resp.close()
                 h.conn.close()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            direct_err = str(exc) if not isinstance(exc, (TimeoutError,)) else "连接渠道模型接口超时"
+            if len(direct_err) > 220:
+                direct_err = direct_err[:220]
+    else:
+        direct_err = "账号未配置可用的 base_url 或密钥"
 
-    # 3. Account model_mapping keys and concrete values.
-    mapping = creds.get("model_mapping") if isinstance(creds.get("model_mapping"), dict) else {}
-    for k, v in mapping.items():
-        if isinstance(k, str) and k.strip() and "*" not in k:
-            models.add(k.strip())
-        if isinstance(v, str) and v.strip() and "*" not in v:
-            models.add(v.strip())
-    if mapping:
-        sources.append("mapping")
+    # Fallback to Sub2API catalog ONLY when channel's own model interface failed or returned nothing.
+    if not models:
+        fallback_models: list[str] = []
+        fb_err = ""
+        try:
+            req = urllib.request.Request(
+                f"{SUB2API_INTERNAL}/api/v1/admin/accounts/{channel_id}/models",
+                headers={"Authorization": auth_header, "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                payload = json.load(resp)
+                data = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(data, list):
+                    fb_seen = set()
+                    for item in data:
+                        mid = item.get("id") if isinstance(item, dict) else str(item)
+                        if isinstance(mid, str) and mid.strip() and "*" not in mid and mid.strip() not in fb_seen:
+                            fb_seen.add(mid.strip())
+                            fallback_models.append(mid.strip())
+        except Exception as exc:  # noqa: BLE001
+            fb_err = str(exc)[:120]
+        if direct_err:
+            warnings.append(f"渠道模型接口加载失败：{direct_err}")
+        if fallback_models:
+            models = fallback_models
+            source_label = "备用来源：Sub2API 模型目录"
+            warnings.append("当前列表来自备用目录而非渠道直连模型接口，如与实际不符请直接在输入框输入自定义模型名后测试")
+        else:
+            source_label = "未能自动获取（可手动输入自定义模型）"
+            if fb_err:
+                warnings.append(f"备用模型目录也加载失败：{fb_err}")
 
-    sorted_models = sorted(models, key=lambda s: (0 if not s.lower().startswith(("gpt-image", "dall-e", "tts", "whisper")) else 1, s.lower()))
-    value = {"models": sorted_models, "mapping": mapping, "sources": sources or ["custom_only"]}
+    groups = fetch_groups_for_channel(channel_id)
+    sorted_models = sorted(models, key=lambda s: (0 if not re.search(r"image|dall-e|tts|whisper|embedding|moderation", s, re.I) else 1, s.lower()))
+    value = {
+        "models": sorted_models,
+        "groups": groups,
+        "source_label": source_label,
+        "warnings": warnings,
+        "direct_ok": bool(source_label.startswith("渠道模型接口") and models),
+    }
+    ttl = 180 if (models and not warnings) else (60 if models else 15)
     with CACHE_LOCK:
-        MODEL_CACHE[channel_id] = (time.monotonic() + 180, value)
+        MODEL_CACHE[channel_id] = (time.monotonic() + ttl, value)
     return value
 
 
@@ -1079,8 +1184,7 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             raise ValueError("max_tokens 必须是整数")
         max_tokens = max(64, min(32768, max_tokens))
-        apply_mapping = body.get("apply_mapping", True)
-        apply_mapping = bool(apply_mapping)
+        apply_mapping = False  # 降智测试不使用模型映射
 
         accounts = {int(a["id"]): a for a in fetch_accounts_raw() if int(a["id"]) in channel_ids}
         missing = [cid for cid in channel_ids if cid not in accounts]
