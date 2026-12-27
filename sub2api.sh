@@ -3,6 +3,8 @@
 # 备份: 复制本文件即可
 # 部署: bash /root/sub2api.sh deploy
 # 或:   /root/sub2api.sh deploy
+# 一键（无需 git，资源自动从 GitHub Release 下载）：
+#   curl -fsSL https://github.com/liyw0205/linux-scripts/releases/latest/download/sub2api-bundle.tar.gz | tar -xz && sudo bash sub2api.sh deploy
 
 set -euo pipefail
 
@@ -975,6 +977,7 @@ deploy_sub2api() {
   fi
 
   local intel_asset_target="${SUB2API_INTEL_TEST_ASSET_INSTALL_DIR:-/usr/local/lib/sub2api/intel-test}"
+  install -d "$(dirname "${install_path}")"
   install -m 755 "${source_path}" "${install_path}"
   local base_dir="$(cd "$(dirname "$source_path")" && pwd)"
   local asset_source="$base_dir/sub2api-model-status"

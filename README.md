@@ -45,7 +45,13 @@ Linux 运维脚本集合，主要面向 Debian / Ubuntu；部分脚本兼容其�
 
 ## 一键命令
 
-各脚本说明页提供对应的一键下载或部署命令。命令从 GitHub 的 main 分支读取；本地新增文件需要先推送到仓库，raw 文件地址才会生效。需要同目录资源的脚本会通过完整仓库安装。
+各脚本说明页提供对应的一键下载或部署命令。命令从 GitHub 的 main 分支读取；本地新增文件需要先推送到仓库，raw 文件地址才会生效。需要同目录资源的脚本会通过完整仓库安装，或通过 GitHub Release 发布资源包后自动下载。
+
+sub2api.sh 附带模型状态页和降智测试页两组资源，推荐直接下载 Release 整包（无需 git）：
+
+    tmp_dir="$(mktemp -d)" && curl -fsSL https://github.com/liyw0205/linux-scripts/releases/latest/download/sub2api-bundle.tar.gz | tar -xz -C "$tmp_dir" && sudo bash "$tmp_dir/sub2api.sh" deploy && rm -rf "$tmp_dir"
+
+详见 [docs/sub2api.md](docs/sub2api.md)。
 
 需要自部署或同目录资源的脚本会先下载到临时文件或克隆完整仓库，再执行；这样脚本能定位自身和配套资源。运行远程脚本前，先确认目标文件和命令参数。大多数服务管理脚本支持直接查看 help。
 

@@ -4,11 +4,19 @@ Sub2API 的 Docker Compose 服务栈管理、日志统计命令、交互式模�
 
 ## 一键部署
 
-以下命令克隆仓库，安装管理命令和状态页资源，并部署模型状态页：
+推荐方式（无需 git，直接下载 GitHub Release 整包，安装管理命令并部署两个页面）：
 
-    repo_dir="$(mktemp -d)" && git clone --depth 1 https://github.com/liyw0205/linux-scripts.git "$repo_dir" && sudo bash "$repo_dir/sub2api.sh" deploy && sudo /usr/local/bin/sub2api model-status-page
+    tmp_dir="$(mktemp -d)" && curl -fsSL https://github.com/liyw0205/linux-scripts/releases/latest/download/sub2api-bundle.tar.gz | tar -xz -C "$tmp_dir" && sudo bash "$tmp_dir/sub2api.sh" deploy && rm -rf "$tmp_dir" && sudo sub2api model-status-page && sudo sub2api intel-test-page
 
-如果只需安装管理命令和资源，可省略最后的 model-status-page。状态页部署要求 Sub2API、new-api-proxy、Docker 和 systemd 正在运行。
+有 git 的机器也可以克隆完整仓库：
+
+    repo_dir="$(mktemp -d)" && git clone --depth 1 https://github.com/liyw0205/linux-scripts.git "$repo_dir" && sudo bash "$repo_dir/sub2api.sh" deploy && rm -rf "$repo_dir" && sudo sub2api model-status-page && sudo sub2api intel-test-page
+
+也可以像其他脚本一样只下载单文件；deploy 会自动从 Release 拉取两个页面的资源目录：
+
+    script_tmp="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/liyw0205/linux-scripts/main/sub2api.sh -o "$script_tmp" && sudo install -m 0755 "$script_tmp" /usr/local/sbin/sub2api.sh && rm -f "$script_tmp" && sudo /usr/local/sbin/sub2api.sh deploy && sudo sub2api model-status-page && sudo sub2api intel-test-page
+
+如果只需安装管理命令和资源，可省略最后的页面部署命令；两个页面命令各自幂等，可单独重复执行。页面部署要求 Sub2API、new-api-proxy、Docker 和 systemd 正在运行；即使机器上没有 /usr/local/lib/sub2api 资源目录，页面命令也会自动从 GitHub Release 下载所需资源（仅需 curl/wget，带 SHA256SUMS 校验）。
 
 默认目录为 /root/sub2api-manual，Compose 文件为 /root/sub2api-manual/docker-compose.yml，PostgreSQL 容器为 sub2api-postgres。
 
@@ -47,14 +55,11 @@ update 会在 PostgreSQL 容器运行时先执行 pg_dump，再拉取并重建 S
 
 ## 无 git 环境 / Release 下载
 
-本仓库通过 GitHub Release 发布打包（tag 形如 `sub2api-v1.0.0`），没有 git 的服务器可直接：
-
-    curl -fsSL https://github.com/liyw0205/linux-scripts/releases/latest/download/sub2api-bundle.tar.gz | tar -xz
-    sudo bash sub2api.sh deploy
-    sudo sub2api intel-test-page
-
+本仓库通过 GitHub Release 发布打包（tag 形如 `sub2api-v1.0.0`），提供
+`sub2api-bundle.tar.gz`（完整包）、`sub2api-intel-test.tar.gz`、`sub2api-model-status.tar.gz` 和 `SHA256SUMS`。
 单独跑 `model-status-page` 或 `intel-test-page` 时，如果脚本旁和 /usr/local/lib/sub2api 下都
 没有对应资源目录，脚本会自动从 Release 下载 `sub2api-intel-test.tar.gz` / `sub2api-model-status.tar.gz`
 （仅需 curl 或 wget，带 SHA256SUMS 校验）。可用 `SUB2API_RELEASE_REPO`、`SUB2API_ASSET_VERSION`
 锁定来源与版本，`SUB2API_NO_AUTO_DOWNLOAD=1` 禁用自动下载，`SUB2API_FORCE_ASSET_DOWNLOAD=1` 强制刷新。
-推送 `sub2api-v*` 标签后由 `.github/workflows/sub2api-release.yml` 自动构建发布。
+推送 `sub2api-v*` 标签后由 `.github/workflows/sub2api-release.yml` 自动构建发布；也可手动执行
+`bash scripts/package_sub2api_release.sh <tag>` 生成同样的产物上传。

@@ -1,6 +1,6 @@
 # Sub2API 模型状态页资源
 
-sub2api-model-status/ 是 sub2api.sh model-status-page 使用的配套资源，不是可单独运行或单文件 curl 安装的应用。通过完整仓库执行 sub2api.sh deploy 时，脚本会把这些资源安装到 /usr/local/lib/sub2api/model-status；部署入口和一键命令见 [sub2api.sh 说明](sub2api.md)。
+sub2api-model-status/ 是 sub2api.sh model-status-page 使用的配套资源，不是可单独运行的应用。通过完整仓库执行 sub2api.sh deploy 时，脚本会把这些资源安装到 /usr/local/lib/sub2api/model-status；没有本地资源时，model-status-page 会自动从 GitHub Release 下载 sub2api-model-status.tar.gz（仅需 curl/wget，带 SHA256SUMS 校验，无需 git）。部署入口和一键命令见 [sub2api.sh 说明](sub2api.md)。
 
 ## 文件职责
 

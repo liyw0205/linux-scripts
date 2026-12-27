@@ -37,7 +37,15 @@
 
 ## 部署与管理
 
-需要完整仓库中的 `sub2api-intel-test/` 目录与 `sub2api.sh`：
+优先使用脚本旁或 `/usr/local/lib/sub2api/intel-test` 下的资源；都没有时，`sub2api.sh` 会自动从
+GitHub Release 下载 `sub2api-intel-test.tar.gz`（仅需 curl/wget，带 SHA256SUMS 校验，无需 git）：
+
+```bash
+tmp_dir="$(mktemp -d)" && curl -fsSL https://github.com/liyw0205/linux-scripts/releases/latest/download/sub2api-bundle.tar.gz | tar -xz -C "$tmp_dir" && sudo bash "$tmp_dir/sub2api.sh" deploy && rm -rf "$tmp_dir"
+sudo sub2api intel-test-page
+```
+
+已克隆完整仓库时直接：
 
 ```bash
 sudo bash sub2api.sh deploy
