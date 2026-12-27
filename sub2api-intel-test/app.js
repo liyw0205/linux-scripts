@@ -132,7 +132,7 @@
   function newBox(ids, hasChannels) {
     return { data: { models: [], groups: [], warnings: [], source_label: "" },
       group: "all", query: "", limit: 50, loading: false, loadError: "", seq: 0,
-      ids: ids, hasChannels: hasChannels };
+      controller: null, debounce: null, ids: ids, hasChannels: hasChannels };
   }
   var mainBox = newBox({
     input: "it-model-input", groups: "it-model-groups", list: "it-model-list", count: "it-model-count",
@@ -180,7 +180,8 @@
       method: opts.method || "GET",
       headers: headers,
       body: opts.body,
-      credentials: "omit"
+      credentials: "omit",
+      signal: opts.signal
     }).then(function (res) {
       return res.text().then(function (raw) {
         var data = {};
@@ -296,8 +297,9 @@
     renderModelBox(mainBox);
     var ids = Array.from(state.selected);
     if (ids.length) {
-      loadModelsForChannels(ids, false, mainBox);
+      loadModelsForChannels(ids, false, mainBox, 350);
     } else {
+      abortBoxLoads(mainBox);
       clearBoxData(mainBox, "未勾选渠道：可直接在上方输入自定义模型名，或先勾选渠道自动加载模型列表。");
     }
   }
@@ -465,9 +467,30 @@
     else if (rBot > listEl.scrollTop + listEl.clientHeight) listEl.scrollTop = rBot - listEl.clientHeight + 8;
   }
 
-  function loadModelsForChannels(ids, force, box) {
+  function abortBoxLoads(box) {
+    if (box.controller) {
+      try { box.controller.abort(); } catch (_e) {}
+      box.controller = null;
+    }
+    if (box.debounce) {
+      clearTimeout(box.debounce);
+      box.debounce = null;
+    }
+  }
+
+  function loadModelsForChannels(ids, force, box, debounceMs) {
     if (!ids.length) return;
+    abortBoxLoads(box);
+    if (debounceMs && !force) {
+      box.debounce = setTimeout(function () {
+        box.debounce = null;
+        loadModelsForChannels(ids, false, box, 0);
+      }, debounceMs);
+      return;
+    }
     var seq = ++box.seq;
+    var controller = new AbortController();
+    box.controller = controller;
     box.loading = true;
     box.loadError = "";
     if (el[box.ids.loadbtn]) el[box.ids.loadbtn].textContent = "加载中…";
@@ -475,10 +498,11 @@
     var slice = ids.slice(0, 8);
     Promise.all(slice.map(function (cid) {
       if (!force && state.modelCache[cid]) return Promise.resolve(state.modelCache[cid]);
-      return api("/channels/" + cid + "/models" + (force ? "?force=1" : "")).then(function (res) {
+      return api("/channels/" + cid + "/models" + (force ? "?force=1" : ""), { signal: controller.signal }).then(function (res) {
         state.modelCache[cid] = res;
         return res;
       }).catch(function (err) {
+        if (err && (err.name === "AbortError")) throw err;
         var chObj = state.channels.find(function (c) { return c.id === cid; });
         return { models: [], groups: [], warnings: [], source_label: "", __error: "渠道 " + (chObj ? chObj.name : ("#" + cid)) + "：" + (err.message || "请求失败") };
       });
@@ -523,10 +547,11 @@
     }).finally(function () {
       if (seq === box.seq) {
         box.loading = false;
+        box.controller = null;
         if (el[box.ids.loadbtn]) el[box.ids.loadbtn].textContent = "刷新模型列表";
         renderModelBox(box);
       }
-    });
+    }).catch(function () {});
   }
 
   function bindModelPicker(box, getIds, emptyToast) {
@@ -1229,8 +1254,9 @@
     renderModelBox(schedBox);
     var ids = Array.from(state.schedSel);
     if (ids.length) {
-      loadModelsForChannels(ids, false, schedBox);
+      loadModelsForChannels(ids, false, schedBox, 350);
     } else {
+      abortBoxLoads(schedBox);
       clearBoxData(schedBox, null);
     }
   }
@@ -1647,11 +1673,18 @@
       enabled: el["it-sched-enabled"].checked
     };
     if (idVal) body.id = parseInt(idVal, 10);
+    var saveBtn = el["it-schedule-form"].querySelector('button[type="submit"]');
+    saveBtn.disabled = true;
+    saveBtn.textContent = "保存中…";
     api("/schedules", { method: "POST", body: body }).then(function () {
+      abortBoxLoads(schedBox);
       el["it-schedule-dialog"].close();
       showToast("定时计划已保存");
       refreshOverview(true);
-    }).catch(function (err) { showToast(err.message, true); });
+    }).catch(function (err) { showToast(err.message, true); }).finally(function () {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "保存定时计划";
+    });
   });
 
   el["it-hist-channel-filter"].addEventListener("change", function (e) { state.histChannel = e.target.value; renderHistoryIfChanged(true); });
@@ -1704,6 +1737,11 @@
 
   el["it-detail-dialog"].addEventListener("close", function () {
     state.detailJob = null;
+  });
+
+  el["it-schedule-dialog"].addEventListener("close", function () {
+    abortBoxLoads(schedBox);
+    schedBox.loading = false;
   });
 
   // ---------------- Timers & boot ----------------

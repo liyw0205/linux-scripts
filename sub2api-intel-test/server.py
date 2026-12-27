@@ -758,7 +758,7 @@ def fetch_channel_models(channel_id: int, auth_header: str, force: bool = False)
     if base_url and token:
         models_url = (base_url if base_url.endswith("/models") else base_url + ("/models" if base_url.endswith("/v1") else "/v1/models"))
         try:
-            h = _open_url(models_url, "GET", {"Accept": "application/json", "Authorization": f"Bearer {token}"}, None, proxy, 10)
+            h = _open_url(models_url, "GET", {"Accept": "application/json", "Authorization": f"Bearer {token}"}, None, proxy, 6)
             try:
                 raw = h.resp.read(12 * 1024 * 1024).decode("utf-8", "replace")
                 if h.resp.status != 200:
@@ -797,7 +797,7 @@ def fetch_channel_models(channel_id: int, auth_header: str, force: bool = False)
                 f"{SUB2API_INTERNAL}/api/v1/admin/accounts/{channel_id}/models",
                 headers={"Authorization": auth_header, "Accept": "application/json"},
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 payload = json.load(resp)
                 data = payload.get("data") if isinstance(payload, dict) else None
                 if isinstance(data, list):
