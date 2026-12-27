@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import gzip
+import hashlib
 import mimetypes
 import os
 import re
@@ -543,6 +544,26 @@ def compatible_config() -> dict:
     }
 
 
+_ASSET_VER: dict[str, tuple[float, str]] = {}
+
+
+def asset_version(name: str) -> str:
+    """Content hash of a static asset so HTML always references fresh URLs."""
+    try:
+        stat = (ROOT / name).stat()
+    except OSError:
+        return "0"
+    cached = _ASSET_VER.get(name)
+    if cached and cached[0] == stat.st_mtime and cached[0] != 0:
+        return cached[1]
+    try:
+        ver = hashlib.sha256((ROOT / name).read_bytes()).hexdigest()[:10]
+    except OSError:
+        return "0"
+    _ASSET_VER[name] = (stat.st_mtime, ver)
+    return ver
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Sub2APIModelStatus/1.0"
 
@@ -579,6 +600,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             payload = (ROOT / asset).read_bytes()
+            if asset == "index.html":
+                html = payload.decode("utf-8")
+                html = html.replace('app.js"', 'app.js?v=' + asset_version("app.js") + '"')
+                html = html.replace('styles.css"', 'styles.css?v=' + asset_version("styles.css") + '"')
+                payload = html.encode("utf-8")
         except OSError:
             send_json(self, 500, {"message": "status page asset unavailable"})
             return

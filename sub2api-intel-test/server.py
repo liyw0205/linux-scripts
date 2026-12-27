@@ -912,6 +912,26 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, value: dict) -> None
     handler.wfile.write(payload)
 
 
+_ASSET_VER: dict[str, tuple[float, str]] = {}
+
+
+def asset_version(name: str) -> str:
+    """Content hash of a static asset so HTML always references fresh URLs."""
+    try:
+        stat = (ROOT / name).stat()
+    except OSError:
+        return "0"
+    cached = _ASSET_VER.get(name)
+    if cached and cached[0] == stat.st_mtime and cached[0] != 0:
+        return cached[1]
+    try:
+        ver = hashlib.sha256((ROOT / name).read_bytes()).hexdigest()[:10]
+    except OSError:
+        return "0"
+    _ASSET_VER[name] = (stat.st_mtime, ver)
+    return ver
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Sub2APIIntelTest/1.0"
     protocol_version = "HTTP/1.1"
@@ -1129,8 +1149,8 @@ class Handler(BaseHTTPRequestHandler):
                 html_text = payload.decode("utf-8")
                 # Explicit same-origin paths for <link>/<script> so they never depend on <base> position,
                 # and place <base> right after charset meta (before any URL-bearing elements).
-                html_text = html_text.replace('href="styles.css"', f'href="{base_dir}/styles.css"', 1)
-                html_text = html_text.replace('src="app.js"', f'src="{base_dir}/app.js"', 1)
+                html_text = html_text.replace('href="styles.css"', f'href="{base_dir}/styles.css?v=' + asset_version("styles.css") + '"', 1)
+                html_text = html_text.replace('src="app.js"', f'src="{base_dir}/app.js?v=' + asset_version("app.js") + '"', 1)
                 base_tag = f'<base href="{base_href}">'
                 if "<base " in html_text:
                     html_text = re.sub(r'<base\s+href="[^"]*">', base_tag, html_text, count=1)
