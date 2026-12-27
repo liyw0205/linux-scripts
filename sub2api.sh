@@ -18,6 +18,12 @@ MODEL_STATUS_MENU_URL="${SUB2API_MODEL_STATUS_MENU_URL:-}"
 SUB2API_PUBLIC_BASE_URL="${SUB2API_PUBLIC_BASE_URL:-${SUB2API_BASE_URL:-}}"
 MODEL_STATUS_NGINX_CONF="${SUB2API_MODEL_STATUS_NGINX_CONF:-/root/newapi-manual/inject/nginx.conf}"
 MODEL_STATUS_PORT="${SUB2API_MODEL_STATUS_PORT:-8162}"
+SUB2API_RELEASE_REPO="${SUB2API_RELEASE_REPO:-liyw0205/linux-scripts}"
+SUB2API_ASSET_VERSION="${SUB2API_ASSET_VERSION:-}"
+SUB2API_NO_AUTO_DOWNLOAD="${SUB2API_NO_AUTO_DOWNLOAD:-0}"
+SUB2API_FORCE_ASSET_DOWNLOAD="${SUB2API_FORCE_ASSET_DOWNLOAD:-0}"
+MODEL_STATUS_ASSET_FILES=(server.py index.html app.js styles.css nginx_patch.py refresh_menu.py)
+INTEL_TEST_ASSET_FILES=(server.py runner.py index.html app.js styles.css nginx_patch.py tunnel_patch.py refresh_menu.py)
 INTEL_TEST_MENU_URL="${SUB2API_INTEL_TEST_MENU_URL:-}"
 INTEL_TEST_NGINX_CONF="${SUB2API_INTEL_TEST_NGINX_CONF:-$MODEL_STATUS_NGINX_CONF}"
 INTEL_TEST_PORT="${SUB2API_INTEL_TEST_PORT:-8163}"
@@ -44,6 +50,17 @@ usage() {
   sub2api deploy                安装本脚本和配套页面资源到系统目录 (默认 /usr/local/bin/sub2api)
 
 目录: 默认 /root/sub2api-manual，可用 SUB2API_APP_DIR 覆盖
+
+资源获取：model-status-page / intel-test-page / deploy 会优先使用脚本旁的
+sub2api-model-status、sub2api-intel-test 目录或 /usr/local/lib/sub2api 下已安装
+资源；都没有时自动从 GitHub Release 下载 tar.gz（仅需 curl/wget，无需 git，
+带 SHA256SUMS 校验）。相关环境变量：
+  SUB2API_RELEASE_REPO          仓库（默认 liyw0205/linux-scripts）
+  SUB2API_ASSET_VERSION         指定 Release tag（默认 latest）
+  SUB2API_NO_AUTO_DOWNLOAD=1    禁止联网自动下载
+  SUB2API_FORCE_ASSET_DOWNLOAD=1 强制重新从 Release 拉取
+无 git 环境可直接下载整包：
+  curl -fsSL https://github.com/liyw0205/linux-scripts/releases/latest/download/sub2api-bundle.tar.gz | tar -xz
 EOF
 }
 
@@ -83,6 +100,108 @@ setting_value() {
   docker exec -i "$POSTGRES_CONTAINER" psql -X -q -A -t -v ON_ERROR_STOP=1 \
     -U "$DB_USER" -d "$DB_NAME" -c \
     "SELECT value FROM settings WHERE key = '$key' LIMIT 1" 2>/dev/null | head -n 1
+}
+
+asset_dir_complete() {
+  local dir="$1"
+  shift
+  [ -d "$dir" ] || return 1
+  local f
+  for f in "$@"; do
+    [ -f "$dir/$f" ] || return 1
+  done
+  return 0
+}
+
+fetch_release_asset() {
+  # $1 = component tarball name (sub2api-intel-test | sub2api-model-status)
+  # remaining args = required files inside the archive
+  local component="$1"
+  shift
+  local required=("$@")
+  local install_dir="/usr/local/lib/sub2api/${component#sub2api-}"
+  [ "$SUB2API_NO_AUTO_DOWNLOAD" = "1" ] && return 1
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    echo "提示：本机没有 curl 或 wget，无法自动下载 $component 资源；请手动放置到 $install_dir" >&2
+    return 1
+  fi
+  local url
+  if [ -n "$SUB2API_ASSET_VERSION" ]; then
+    url="https://github.com/$SUB2API_RELEASE_REPO/releases/download/$SUB2API_ASSET_VERSION/$component.tar.gz"
+  else
+    url="https://github.com/$SUB2API_RELEASE_REPO/releases/latest/download/$component.tar.gz"
+  fi
+  echo "本地未找到 $component 资源，正在从 GitHub Release 下载：$url" >&2
+  local tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/sub2api-asset.XXXXXX")"
+  local ok=0
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 --connect-timeout 15 -o "$tmp/$component.tar.gz" "$url" && ok=1
+  else
+    wget -q -O "$tmp/$component.tar.gz" "$url" && ok=1
+  fi
+  if [ "$ok" != "1" ]; then
+    echo "下载失败：$url（可设置 SUB2API_ASSET_VERSION 指定版本，或手动放置资源目录）" >&2
+    rm -rf -- "$tmp"
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    local sums_url="${url%/$component.tar.gz}/SHA256SUMS"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --retry 2 --connect-timeout 10 -o "$tmp/SHA256SUMS" "$sums_url" 2>/dev/null || true
+    else
+      wget -q -O "$tmp/SHA256SUMS" "$sums_url" 2>/dev/null || true
+    fi
+    if [ -s "$tmp/SHA256SUMS" ] && grep -q "$component.tar.gz" "$tmp/SHA256SUMS"; then
+      local want got
+      want="$(awk -v f="$component.tar.gz" '$2==f || $2=="*"f {print $1; exit}' "$tmp/SHA256SUMS")"
+      got="$(sha256sum "$tmp/$component.tar.gz" | awk '{print $1}')"
+      if [ -n "$want" ] && [ "$want" != "$got" ]; then
+        echo "SHA256 校验失败：$component，已拒绝使用下载包" >&2
+        rm -rf -- "$tmp"
+        return 1
+      fi
+    fi
+  fi
+  tar -xzf "$tmp/$component.tar.gz" -C "$tmp" || { rm -rf -- "$tmp"; return 1; }
+  local src="$tmp/$component"
+  [ -d "$src" ] || src="$tmp"
+  local f
+  for f in "${required[@]}"; do
+    if [ ! -f "$src/$f" ]; then
+      echo "下载的 $component 包缺少文件：$f" >&2
+      rm -rf -- "$tmp"
+      return 1
+    fi
+  done
+  install -d -m 0755 "$install_dir"
+  ( cd "$src" && tar -cf - . ) | ( cd "$install_dir" && tar -xf - )
+  rm -rf -- "$tmp"
+  printf '%s\n' "$install_dir"
+}
+
+resolve_asset_dir() {
+  # $1 = component name; $2 = env override value; $3 = adjacent dir; $4 = installed dir; rest = required files
+  local component="$1" env_dir="$2" adjacent="$3" installed="$4"
+  shift 4
+  local required=("$@")
+  if [ -n "$env_dir" ]; then
+    printf '%s\n' "$env_dir"
+    return 0
+  fi
+  if [ "$SUB2API_FORCE_ASSET_DOWNLOAD" = "1" ]; then
+    fetch_release_asset "$component" "${required[@]}"
+    return $?
+  fi
+  if asset_dir_complete "$adjacent" "${required[@]}"; then
+    printf '%s\n' "$adjacent"
+    return 0
+  fi
+  if asset_dir_complete "$installed" "${required[@]}"; then
+    printf '%s\n' "$installed"
+    return 0
+  fi
+  fetch_release_asset "$component" "${required[@]}"
 }
 
 normalize_public_base_url() {
@@ -396,13 +515,8 @@ model_status_command() {
 
 model_status_asset_dir() {
   local adjacent="$(cd "$(dirname "$SELF")" && pwd)/sub2api-model-status"
-  if [ -n "${SUB2API_MODEL_STATUS_ASSET_DIR:-}" ]; then
-    printf '%s\n' "$SUB2API_MODEL_STATUS_ASSET_DIR"
-  elif [ -d "$adjacent" ]; then
-    printf '%s\n' "$adjacent"
-  else
-    printf '%s\n' "${SUB2API_MODEL_STATUS_ASSET_INSTALL_DIR:-/usr/local/lib/sub2api/model-status}"
-  fi
+  resolve_asset_dir sub2api-model-status "${SUB2API_MODEL_STATUS_ASSET_DIR:-}" "$adjacent" \
+    "${SUB2API_MODEL_STATUS_ASSET_INSTALL_DIR:-/usr/local/lib/sub2api/model-status}" "${MODEL_STATUS_ASSET_FILES[@]}"
 }
 
 remove_model_status_ui() {
@@ -427,7 +541,7 @@ remove_model_status_ui() {
 
 install_model_status_ui() {
   local asset_dir target gateway file frame_ancestors
-  asset_dir="$(model_status_asset_dir)"
+  asset_dir="$(model_status_asset_dir)" || die "找不到模型状态资源，且自动下载失败；请在本机放置 sub2api-model-status 目录、设置 SUB2API_MODEL_STATUS_ASSET_DIR，或联网后重试（无需 git，curl 即可）"
   target="$APP_DIR/model-status"
   [ -d "$asset_dir" ] || die "model status assets not found: $asset_dir"
   for file in server.py index.html app.js styles.css nginx_patch.py refresh_menu.py; do
@@ -668,13 +782,8 @@ SQLMENU
 
 intel_test_asset_dir() {
   local adjacent="$(cd "$(dirname "$SELF")" && pwd)/sub2api-intel-test"
-  if [ -n "${SUB2API_INTEL_TEST_ASSET_DIR:-}" ]; then
-    printf '%s\n' "$SUB2API_INTEL_TEST_ASSET_DIR"
-  elif [ -d "$adjacent" ]; then
-    printf '%s\n' "$adjacent"
-  else
-    printf '%s\n' "${SUB2API_INTEL_TEST_ASSET_INSTALL_DIR:-/usr/local/lib/sub2api/intel-test}"
-  fi
+  resolve_asset_dir sub2api-intel-test "${SUB2API_INTEL_TEST_ASSET_DIR:-}" "$adjacent" \
+    "${SUB2API_INTEL_TEST_ASSET_INSTALL_DIR:-/usr/local/lib/sub2api/intel-test}" "${INTEL_TEST_ASSET_FILES[@]}"
 }
 
 remove_intel_test_ui() {
@@ -722,7 +831,7 @@ install_intel_test_ui() {
   [ "$#" -eq 0 ] || die "unknown intel-test-page option: $1"
 
   local asset_dir target gateway file frame_origin server_name frame_ancestors
-  asset_dir="$(intel_test_asset_dir)"
+  asset_dir="$(intel_test_asset_dir)" || die "找不到降智测试资源，且自动下载失败；请放置 sub2api-intel-test 目录、设置 SUB2API_INTEL_TEST_ASSET_DIR，或联网后重试（无需 git，curl 即可）"
   target="$APP_DIR/intel-test"
   [ -d "$asset_dir" ] || die "intel test assets not found: $asset_dir"
   for file in server.py runner.py index.html app.js styles.css nginx_patch.py tunnel_patch.py refresh_menu.py; do
@@ -870,23 +979,33 @@ deploy_sub2api() {
   install -m 755 "${source_path}" "${install_path}"
   local base_dir="$(cd "$(dirname "$source_path")" && pwd)"
   local asset_source="$base_dir/sub2api-model-status"
-  if [ -d "$asset_source" ] && [ -f "$asset_source/server.py" ] && [ -f "$asset_source/index.html" ] \
-     && [ -f "$asset_source/nginx_patch.py" ] && [ -f "$asset_source/refresh_menu.py" ]; then
+  if asset_dir_complete "$asset_source" "${MODEL_STATUS_ASSET_FILES[@]}"; then
     install -d -m 0755 "$asset_target"
-    install -m 0644 "$asset_source"/server.py "$asset_source"/index.html \
-      "$asset_source"/app.js "$asset_source"/styles.css "$asset_source"/nginx_patch.py "$asset_source"/refresh_menu.py "$asset_target/"
+    for file in "${MODEL_STATUS_ASSET_FILES[@]}"; do
+      install -m 0644 "$asset_source/$file" "$asset_target/$file"
+    done
+  elif asset_dir_complete "$asset_target" "${MODEL_STATUS_ASSET_FILES[@]}"; then
+    echo "提示：脚本旁没有 sub2api-model-status，沿用已安装的 $asset_target 资源。"
+  elif fetched="$(fetch_release_asset sub2api-model-status "${MODEL_STATUS_ASSET_FILES[@]}")"; then
+    echo "已从 GitHub Release 自动下载模型状态资源: $fetched"
   else
-    echo "提示：未在脚本旁找到 sub2api-model-status 目录，跳过模型状态资源覆盖。"
+    echo "提示：未找到 sub2api-model-status 资源且自动下载失败，跳过模型状态资源安装。"
   fi
 
   local intel_source="$base_dir/sub2api-intel-test"
-  [ -d "$intel_source" ] || die "intel test assets not found beside script: $intel_source"
-  install -d -m 0755 "$intel_asset_target"
   local file
-  for file in server.py runner.py index.html app.js styles.css nginx_patch.py tunnel_patch.py refresh_menu.py; do
-    [ -f "$intel_source/$file" ] || die "intel test asset missing: $file"
-    install -m 0644 "$intel_source/$file" "$intel_asset_target/$file"
-  done
+  if asset_dir_complete "$intel_source" "${INTEL_TEST_ASSET_FILES[@]}"; then
+    install -d -m 0755 "$intel_asset_target"
+    for file in "${INTEL_TEST_ASSET_FILES[@]}"; do
+      install -m 0644 "$intel_source/$file" "$intel_asset_target/$file"
+    done
+  elif asset_dir_complete "$intel_asset_target" "${INTEL_TEST_ASSET_FILES[@]}"; then
+    echo "提示：脚本旁没有 sub2api-intel-test，沿用已安装的 $intel_asset_target 资源。"
+  elif fetched="$(fetch_release_asset sub2api-intel-test "${INTEL_TEST_ASSET_FILES[@]}")"; then
+    echo "已从 GitHub Release 自动下载降智测试资源: $fetched"
+  else
+    die "intel test assets not found beside script: $intel_source（且自动下载失败）"
+  fi
   echo "已部署到: ${install_path}"
   echo "模型状态页面资源: ${asset_target}（未覆盖已运行服务目录）"
   echo "降智测试页面资源: ${intel_asset_target}"

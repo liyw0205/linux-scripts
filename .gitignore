@@ -5,3 +5,4 @@ webdav_copyto_relay.conf
 *.pid
 __pycache__/
 *.pyc
+dist/

@@ -44,3 +44,17 @@ update 会在 PostgreSQL 容器运行时先执行 pg_dump，再拉取并重建 S
 ## 降智测试页
 
 `sub2api intel-test-page` 部署独立的「降智测试」菜单和后台异步服务：支持任意渠道（含未启用/不可调度账号）、渠道模型或自定义模型、`自动/Chat Completions/Responses/Message` 接口、字符画宠物与鹈鹕骑车 SVG 动画内置提示词，后台执行测试、保存历史并支持按渠道定时测试。全程不重启 Sub2API 主容器。详见 [sub2api-intel-test.md](sub2api-intel-test.md)。
+
+## 无 git 环境 / Release 下载
+
+本仓库通过 GitHub Release 发布打包（tag 形如 `sub2api-v1.0.0`），没有 git 的服务器可直接：
+
+    curl -fsSL https://github.com/liyw0205/linux-scripts/releases/latest/download/sub2api-bundle.tar.gz | tar -xz
+    sudo bash sub2api.sh deploy
+    sudo sub2api intel-test-page
+
+单独跑 `model-status-page` 或 `intel-test-page` 时，如果脚本旁和 /usr/local/lib/sub2api 下都
+没有对应资源目录，脚本会自动从 Release 下载 `sub2api-intel-test.tar.gz` / `sub2api-model-status.tar.gz`
+（仅需 curl 或 wget，带 SHA256SUMS 校验）。可用 `SUB2API_RELEASE_REPO`、`SUB2API_ASSET_VERSION`
+锁定来源与版本，`SUB2API_NO_AUTO_DOWNLOAD=1` 禁用自动下载，`SUB2API_FORCE_ASSET_DOWNLOAD=1` 强制刷新。
+推送 `sub2api-v*` 标签后由 `.github/workflows/sub2api-release.yml` 自动构建发布。
