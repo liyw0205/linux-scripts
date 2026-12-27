@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>降智测试 - Sub2API</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/intel-test/styles.css">
+  <script src="/intel-test/app.js" defer></script>
+</head>
+<body>
+  <main class="it-root" id="it-root">
+    <header class="it-topbar">
+      <div class="it-title-group">
+        <div class="it-title-row">
+          <h1>降智测试</h1>
+          <span class="it-live-pill" id="it-live-summary">连接中…</span>
+        </div>
+        <p class="it-muted">直连所选渠道的上游接口（含未启用、不可调度渠道）· 后台异步执行，关闭页面不影响测试与定时计划</p>
+      </div>
+      <div class="it-topbar-actions">
+        <span class="it-muted it-updated" id="it-updated"></span>
+        <button type="button" class="it-btn it-btn-ghost" id="it-help-btn" title="测试原理与说明">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>
+          <span>说明</span>
+        </button>
+        <button type="button" class="it-btn" id="it-refresh-btn" title="立即刷新数据">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 6M4 12l2 6a7 7 0 0 0 12.4-3"/></svg>
+          <span>刷新</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="it-error-banner" class="it-alert it-alert-danger" role="alert" hidden></div>
+    <div id="it-toast" class="it-toast" role="status" hidden></div>
+
+    <div class="it-layout">
+      <aside class="it-left">
+        <section class="it-card it-launch-card">
+          <div class="it-card-head">
+            <h2>发起降智测试</h2>
+            <button type="button" class="it-btn it-btn-xs it-btn-ghost" id="it-reset-form-btn">重置</button>
+          </div>
+
+          <div class="it-field">
+            <div class="it-field-label-row">
+              <label class="it-label">1. 选择渠道</label>
+              <span class="it-badge it-badge-primary" id="it-selected-count">已选 0</span>
+            </div>
+            <input type="search" class="it-input" id="it-channel-search" placeholder="搜索渠道名称或 #ID">
+            <div class="it-filter-row">
+              <div class="it-segment it-segment-sm" role="group" aria-label="渠道启用状态筛选">
+                <button type="button" class="active" data-ch-filter="all">全部</button>
+                <button type="button" data-ch-filter="enabled">启用中</button>
+                <button type="button" data-ch-filter="disabled">未启用/异常</button>
+              </div>
+              <div class="it-inline-actions">
+                <button type="button" class="it-link-btn" id="it-select-visible-btn">全选筛选</button>
+                <button type="button" class="it-link-btn" id="it-clear-selected-btn">清空</button>
+              </div>
+            </div>
+            <div class="it-channel-list" id="it-channel-list" role="listbox" aria-label="渠道列表（可多选）"></div>
+            <p class="it-hint">勾选框可多选，点击行即选中单个渠道；未启用或不可调度渠道也可直接测试。</p>
+          </div>
+
+          <div class="it-field">
+            <div class="it-field-label-row">
+              <label class="it-label" for="it-model-input">2. 渠道模型 / 自定义模型</label>
+              <button type="button" class="it-link-btn" id="it-load-models-btn">加载渠道模型</button>
+            </div>
+            <input type="text" class="it-input it-mono" id="it-model-input" list="it-model-datalist" placeholder="选择或输入模型名，如 gpt-6.3-astra" autocomplete="off">
+            <datalist id="it-model-datalist"></datalist>
+            <div class="it-model-chips" id="it-model-chips"></div>
+            <p class="it-hint" id="it-model-hint">选择 1 个渠道后自动加载该渠道可用模型，也可直接输入自定义模型名。</p>
+          </div>
+
+          <div class="it-field">
+            <label class="it-label">3. 测试接口</label>
+            <div class="it-api-grid" id="it-api-grid" role="radiogroup" aria-label="测试接口">
+              <button type="button" class="it-api-btn active" data-api-type="auto"><strong>自动</strong><span>按渠道智能选择/回退</span></button>
+              <button type="button" class="it-api-btn" data-api-type="chat_completions"><strong>Chat Completions</strong><span>/v1/chat/completions</span></button>
+              <button type="button" class="it-api-btn" data-api-type="responses"><strong>Responses</strong><span>/v1/responses</span></button>
+              <button type="button" class="it-api-btn" data-api-type="messages"><strong>Message</strong><span>/v1/messages</span></button>
+            </div>
+          </div>
+
+          <div class="it-field">
+            <label class="it-label" for="it-preset-select">4. 测试提示词</label>
+            <select class="it-select" id="it-preset-select">
+              <option value="ascii_pet">内置：字符画「宠物」（禁联网/禁工具）</option>
+              <option value="pelican_svg">内置：鹈鹕骑自行车 SVG 2D 动画（热门降智题）</option>
+              <option value="pelican_classic">内置：Generate an SVG of a pelican riding a bicycle（原版）</option>
+              <option value="custom">自定义提示词</option>
+            </select>
+            <p class="it-hint" id="it-preset-hint"></p>
+            <textarea class="it-textarea it-mono" id="it-prompt-input" rows="4" placeholder="输入测试提示词…"></textarea>
+          </div>
+
+          <div class="it-options-row">
+            <div>
+              <label class="it-label-sm" for="it-max-tokens">最大输出 Token</label>
+              <input type="number" class="it-input" id="it-max-tokens" value="8192" min="256" max="32768" step="512">
+            </div>
+            <label class="it-check-label it-check-bottom" title="若渠道配置了模型映射（model_mapping），请求上游时使用映射后的真实模型名">
+              <input type="checkbox" id="it-apply-mapping" checked>
+              <span>应用渠道模型映射</span>
+            </label>
+          </div>
+
+          <button type="button" class="it-btn it-btn-primary it-btn-block it-btn-lg" id="it-submit-btn">开始降智测试</button>
+          <p class="it-center-hint">提交后立即返回后台队列，无需在本页等候</p>
+        </section>
+      </aside>
+
+      <div class="it-right">
+        <section class="it-card" aria-labelledby="it-running-title">
+          <div class="it-card-head">
+            <div class="it-head-title-wrap">
+              <h2 id="it-running-title">正在测试</h2>
+              <span class="it-count-badge" id="it-running-count">0</span>
+              <span class="it-muted it-xs">每 2 秒自动同步</span>
+            </div>
+            <button type="button" class="it-btn it-btn-xs it-btn-ghost" id="it-cancel-all-btn" hidden>取消全部排队/运行</button>
+          </div>
+          <div id="it-running-list" class="it-running-list"></div>
+        </section>
+
+        <section class="it-card" aria-labelledby="it-schedule-title">
+          <div class="it-card-head">
+            <div class="it-head-title-wrap">
+              <h2 id="it-schedule-title">定时降智测试</h2>
+              <span class="it-count-badge it-count-green" id="it-schedule-enabled-count">0</span>
+            </div>
+            <button type="button" class="it-btn it-btn-sm it-btn-secondary" id="it-new-schedule-btn">+ 新建定时计划</button>
+          </div>
+          <div id="it-schedule-list" class="it-schedule-list"></div>
+        </section>
+
+        <section class="it-card" aria-labelledby="it-history-title">
+          <div class="it-card-head it-history-head">
+            <div class="it-head-title-wrap">
+              <h2 id="it-history-title">测试历史</h2>
+              <span class="it-count-badge" id="it-history-count">0</span>
+            </div>
+            <div class="it-inline-actions">
+              <button type="button" class="it-btn it-btn-xs it-btn-ghost" id="it-export-btn">导出记录</button>
+              <button type="button" class="it-btn it-btn-xs it-btn-ghost it-danger-text" id="it-clear-history-btn">清空已完成</button>
+            </div>
+          </div>
+          <div class="it-history-filters">
+            <select class="it-select it-select-sm" id="it-hist-channel-filter" aria-label="按渠道筛选历史"><option value="">全部渠道</option></select>
+            <select class="it-select it-select-sm" id="it-hist-verdict-filter" aria-label="按初判结果筛选历史">
+              <option value="">全部初判</option>
+              <option value="good">结构完整 / 表现尚可</option>
+              <option value="warn">部分可疑</option>
+              <option value="bad">疑似降智</option>
+              <option value="error">测试失败</option>
+              <option value="info">其他已完成</option>
+            </select>
+            <select class="it-select it-select-sm" id="it-hist-source-filter" aria-label="按来源筛选历史">
+              <option value="">全部来源</option>
+              <option value="manual">手动提交</option>
+              <option value="schedule">定时计划</option>
+            </select>
+            <input type="search" class="it-input it-input-sm" id="it-hist-search" placeholder="搜索模型或渠道">
+          </div>
+          <div class="it-table-wrap">
+            <table class="it-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>渠道</th>
+                  <th>模型</th>
+                  <th>接口</th>
+                  <th>提示词 / 来源</th>
+                  <th>启发式初判</th>
+                  <th>耗时 / 规模</th>
+                  <th>人工评级</th>
+                  <th class="it-th-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="it-history-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <dialog class="it-dialog it-detail-dialog" id="it-detail-dialog" aria-labelledby="it-detail-title">
+    <div class="it-dialog-head">
+      <div class="it-detail-head-left">
+        <h2 id="it-detail-title">测试详情</h2>
+        <div class="it-detail-badges" id="it-detail-badges"></div>
+      </div>
+      <button type="button" class="it-icon-btn" data-close-dialog="it-detail-dialog" aria-label="关闭" title="关闭">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 6-12 12M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="it-detail-body" id="it-detail-body"></div>
+  </dialog>
+
+  <dialog class="it-dialog it-schedule-dialog" id="it-schedule-dialog" aria-labelledby="it-schedule-dialog-title">
+    <div class="it-dialog-head">
+      <h2 id="it-schedule-dialog-title">新建定时降智测试</h2>
+      <button type="button" class="it-icon-btn" data-close-dialog="it-schedule-dialog" aria-label="关闭" title="关闭">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 6-12 12M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <form id="it-schedule-form" class="it-schedule-form">
+      <input type="hidden" id="it-sched-id">
+      <div class="it-form-grid">
+        <div class="it-field">
+          <label class="it-label" for="it-sched-channel">渠道（含未启用）</label>
+          <select class="it-select" id="it-sched-channel" required></select>
+        </div>
+        <div class="it-field">
+          <label class="it-label" for="it-sched-model">模型</label>
+          <input class="it-input it-mono" id="it-sched-model" list="it-sched-model-datalist" required placeholder="模型名">
+          <datalist id="it-sched-model-datalist"></datalist>
+        </div>
+        <div class="it-field">
+          <label class="it-label" for="it-sched-api">测试接口</label>
+          <select class="it-select" id="it-sched-api">
+            <option value="auto">自动</option>
+            <option value="chat_completions">Chat Completions (/v1/chat/completions)</option>
+            <option value="responses">Responses (/v1/responses)</option>
+            <option value="messages">Message (/v1/messages)</option>
+          </select>
+        </div>
+        <div class="it-field">
+          <label class="it-label">执行频率</label>
+          <div class="it-interval-row">
+            <span>每</span>
+            <input type="number" class="it-input" id="it-sched-interval-value" min="1" max="99999" value="1" required>
+            <select class="it-select" id="it-sched-interval-unit">
+              <option value="1">分钟</option>
+              <option value="60" selected>小时</option>
+              <option value="1440">天</option>
+            </select>
+          </div>
+        </div>
+        <div class="it-field it-form-span-2">
+          <label class="it-label" for="it-sched-preset">提示词模板</label>
+          <select class="it-select" id="it-sched-preset">
+            <option value="pelican_svg">鹈鹕骑自行车 SVG 2D 动画</option>
+            <option value="ascii_pet">字符画「宠物」（禁联网/禁工具）</option>
+            <option value="pelican_classic">鹈鹕骑车经典静态 SVG 提示词</option>
+            <option value="custom">自定义提示词</option>
+          </select>
+        </div>
+        <div class="it-field it-form-span-2">
+          <label class="it-label" for="it-sched-prompt">提示词内容</label>
+          <textarea class="it-textarea it-mono" id="it-sched-prompt" rows="4"></textarea>
+        </div>
+        <div class="it-field">
+          <label class="it-label" for="it-sched-max-tokens">最大输出 Token</label>
+          <input type="number" class="it-input" id="it-sched-max-tokens" value="8192" min="256" max="32768">
+        </div>
+        <div class="it-field it-check-field">
+          <label class="it-check-label"><input type="checkbox" id="it-sched-enabled" checked><span>启用此定时计划</span></label>
+        </div>
+      </div>
+      <div class="it-dialog-foot">
+        <button type="button" class="it-btn" data-close-dialog="it-schedule-dialog">取消</button>
+        <button type="submit" class="it-btn it-btn-primary">保存定时计划</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="it-dialog" id="it-help-dialog" aria-labelledby="it-help-title">
+    <div class="it-dialog-head">
+      <h2 id="it-help-title">关于降智测试</h2>
+      <button type="button" class="it-icon-btn" data-close-dialog="it-help-dialog" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 6-12 12M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="it-help-body">
+      <h3>1. 测试原理（不重启主容器）</h3>
+      <p>本页面由独立的系统后台服务运行。测试请求读取所选渠道在 Sub2API 中保存的上游地址、凭据和代理配置，<strong>直接向该渠道上游发起请求</strong>，不经过 Sub2API 的流量调度器，因此即使渠道处于「不可调度」「已禁用」或「异常」状态也能测试。整个过程不会修改或重启 Sub2API 主容器。</p>
+      <h3>2. 内置提示词</h3>
+      <p><strong>字符画「宠物」：</strong><code>禁止联网，禁止调用工具，在对话瞬间直接用字符画绘制出两个大字宠物。</code>重点看能否立刻画出「宠」「物」两个大字，而不是只给解释或调用工具。页面会提供等宽字体渲染视图。</p>
+      <p><strong>鹈鹕骑车动画：</strong><code>创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试</code>这是中文社区流行的降智测试题；另有 Simon Willison 经典原版提示词可选。SVG/HTML 结果可在沙箱预览中直接运行动画。</p>
+      <h3>3. 异步、历史与定时</h3>
+      <p>提交后任务进入服务器端队列后台执行，你关掉页面或刷新后历史仍会保留。「正在测试」中可查看实时生成的内容或取消任务。定时计划按设定间隔自动给指定渠道跑指定题目，即使页面没打开也会持续执行。</p>
+      <h3>4. 如何判断结果</h3>
+      <p>「启发式初判」只根据拒答措辞、工具调用、代码是否闭合、是否存在省略语句、SVG 图形元素数量与动画标记、字符画规模等客观信号给出参考提示，<strong>不能替代人眼判断</strong>。请在预览和原文里确认效果后，用「人工评级」标记满血 / 轻微降智 / 严重降智。</p>
+    </div>
+  </dialog>
+
+  <datalist id="it-empty-datalist"></datalist>
+</body>
+</html>

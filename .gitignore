@@ -3,3 +3,5 @@ webdav_copyto_relay.conf
 *.bak.*
 *.log
 *.pid
+__pycache__/
+*.pyc

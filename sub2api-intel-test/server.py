@@ -1,0 +1,1176 @@
+#!/usr/bin/env python3
+"""Async model intelligence test sidecar for Sub2API (降智测试).
+
+Runs as its own systemd service. Talks to Sub2API Postgres via read-only queries on
+accounts/proxies and never modifies or restarts the Sub2API application container.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit, urlunsplit
+
+from runner import (
+    API_TYPES,
+    PRESETS,
+    TestCancelled,
+    UpstreamFailure,
+    _open_url,
+    analyze_result,
+    preview_document,
+    run_upstream_test,
+)
+
+ROOT = Path(os.environ.get("SUB2API_INTEL_DIR", "/root/sub2api-manual/intel-test"))
+DATA_DIR = Path(os.environ.get("SUB2API_INTEL_DATA_DIR", str(ROOT / "data")))
+DB_PATH = Path(os.environ.get("SUB2API_INTEL_DB", str(DATA_DIR / "intel_test.db")))
+LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
+LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8163"))
+AUTH_URL = os.environ.get("SUB2API_AUTH_URL", "http://127.0.0.1:6780/api/v1/auth/me")
+SUB2API_INTERNAL = os.environ.get("SUB2API_INTERNAL_URL", "http://127.0.0.1:6780").rstrip("/")
+FRAME_ORIGIN = os.environ.get("SUB2API_FRAME_ORIGIN", "https://sub.0402051.xyz")
+FRAME_ANCESTORS = tuple(filter(None, (p.strip() for p in os.environ.get("SUB2API_FRAME_ANCESTORS", "").split(","))))
+PUBLIC_PREFIX = os.environ.get("SUB2API_INTEL_PUBLIC_PREFIX", "/intel-test").rstrip("/") or "/intel-test"
+POSTGRES_CONTAINER = os.environ.get("SUB2API_POSTGRES_CONTAINER", "sub2api-postgres")
+DB_USER = os.environ.get("SUB2API_DB_USER", "sub2api")
+DB_NAME = os.environ.get("SUB2API_DB_NAME", "sub2api")
+WORKERS = max(1, min(16, int(os.environ.get("SUB2API_INTEL_WORKERS", "4"))))
+KEEP_COMPLETED = max(100, int(os.environ.get("SUB2API_INTEL_KEEP", "3000")))
+
+PATH_PREFIXES = (
+    "/api/enhancements/sub2api-intel-test",
+    "/api/enhancements/intel-test",
+    "/sub2api-intel-test",
+    "/intel-test",
+)
+API_PATH_PREFIXES = (
+    "/api/enhancements/sub2api-intel-test/api",
+    "/api/enhancements/intel-test/api",
+    "/intel-test/api",
+    "/sub2api-intel-test/api",
+)
+
+DB_LOCK = threading.RLock()
+QUEUE_COND = threading.Condition()
+QUEUE: deque[str] = deque()
+CANCEL_EVENTS: dict[str, threading.Event] = {}
+LIVE: dict[str, dict] = {}
+AUTH_CACHE: dict[str, tuple[float, dict]] = {}
+MODEL_CACHE: dict[int, tuple[float, dict]] = {}
+CACHE_LOCK = threading.Lock()
+SECRET_PATH = DATA_DIR / ".preview_secret"
+SECRET_KEY = b""
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    channel_name TEXT NOT NULL,
+    platform TEXT NOT NULL DEFAULT '',
+    account_status TEXT NOT NULL DEFAULT '',
+    schedulable INTEGER NOT NULL DEFAULT 0,
+    requested_model TEXT NOT NULL,
+    upstream_model TEXT NOT NULL DEFAULT '',
+    api_type TEXT NOT NULL,
+    resolved_api_type TEXT NOT NULL DEFAULT '',
+    prompt_preset TEXT NOT NULL,
+    prompt_kind TEXT NOT NULL DEFAULT 'custom',
+    prompt TEXT NOT NULL,
+    max_tokens INTEGER NOT NULL DEFAULT 8192,
+    apply_mapping INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'manual',
+    schedule_id INTEGER,
+    status TEXT NOT NULL,
+    output TEXT NOT NULL DEFAULT '',
+    reasoning TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    http_status INTEGER,
+    ttft_ms INTEGER,
+    duration_ms INTEGER,
+    usage_json TEXT NOT NULL DEFAULT '{}',
+    verdict_json TEXT NOT NULL DEFAULT '{}',
+    tool_called INTEGER NOT NULL DEFAULT 0,
+    manual_rating TEXT NOT NULL DEFAULT '',
+    manual_note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_finished ON jobs(finished_at DESC);
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    interval_minutes INTEGER NOT NULL DEFAULT 60,
+    model TEXT NOT NULL,
+    api_type TEXT NOT NULL DEFAULT 'auto',
+    prompt_preset TEXT NOT NULL DEFAULT 'pelican_svg',
+    custom_prompt TEXT NOT NULL DEFAULT '',
+    max_tokens INTEGER NOT NULL DEFAULT 8192,
+    last_run_at REAL,
+    next_run_at REAL NOT NULL,
+    last_job_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+
+
+def init_storage() -> None:
+    global SECRET_KEY
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(DATA_DIR, 0o700)
+    if not SECRET_PATH.exists():
+        SECRET_PATH.write_bytes(secrets.token_bytes(32))
+        os.chmod(SECRET_PATH, 0o600)
+    SECRET_KEY = SECRET_PATH.read_bytes()
+    with DB_LOCK:
+        conn = _connect()
+        try:
+            conn.executescript(SCHEMA)
+            # Recover jobs interrupted by a service restart.
+            now = time.time()
+            stale = conn.execute(
+                "SELECT id, channel_id, requested_model, upstream_model, api_type, prompt, prompt_kind "
+                "FROM jobs WHERE status='running'"
+            ).fetchall()
+            for row in stale:
+                verdict = analyze_result(row[6] or "custom", "", "", {"status": "failed", "error": "服务重启导致运行中断"})
+                conn.execute(
+                    "UPDATE jobs SET status='failed', error=?, finished_at=?, verdict_json=? WHERE id=?",
+                    ("服务重启导致运行中断（测试未丢失，可重新发起）", now, json.dumps(verdict, ensure_ascii=False), row[0]),
+                )
+            queued_ids = [r[0] for r in conn.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY created_at ASC").fetchall()]
+            conn.commit()
+            for jid in queued_ids:
+                CANCEL_EVENTS[jid] = threading.Event()
+                QUEUE.append(jid)
+        finally:
+            conn.close()
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), timeout=30, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def db_query(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    with DB_LOCK:
+        conn = _connect()
+        try:
+            return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+
+
+def db_execute(sql: str, params: tuple = ()) -> int:
+    with DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+
+def row_to_job(row: sqlite3.Row, include_output: bool = False) -> dict:
+    d = dict(row)
+    try:
+        verdict = json.loads(d.pop("verdict_json", "") or "{}")
+    except ValueError:
+        verdict = {}
+    try:
+        usage = json.loads(d.pop("usage_json", "") or "{}")
+    except ValueError:
+        usage = {}
+    prompt = d.get("prompt", "")
+    d.pop("prompt", None)
+    out = d.pop("output", "") or ""
+    reasoning = d.pop("reasoning", "") or ""
+    d["verdict"] = verdict
+    d["usage"] = usage
+    d["prompt_preview"] = prompt[:80] + ("…" if len(prompt) > 80 else "")
+    d["prompt_chars"] = len(prompt)
+    d["output_chars"] = len(out)
+    if include_output:
+        d["output"] = out
+        d["reasoning"] = reasoning
+        d["prompt"] = prompt
+        live = LIVE.get(d["id"])
+        if live:
+            d["output"] = live.get("output", out)
+            d["reasoning"] = live.get("reasoning", reasoning)
+            d["output_chars"] = len(d["output"])
+            live_meta = live.get("meta") or {}
+            if live_meta.get("ttft_ms") is not None:
+                d["ttft_ms"] = live_meta["ttft_ms"]
+            if live_meta.get("resolved_api_type"):
+                d["resolved_api_type"] = live_meta["resolved_api_type"]
+            d["tool_called"] = bool(live_meta.get("tool_called")) or d["tool_called"]
+    else:
+        d["output_excerpt"] = out[:280]
+    return d
+
+
+def list_jobs(statuses: tuple[str, ...] | None = None, channel_id: int | None = None, limit: int = 80) -> list[dict]:
+    clauses, params = [], []
+    if statuses:
+        placeholders = ",".join("?" for _ in statuses)
+        clauses.append(f"status IN ({placeholders})")
+        params.extend(statuses)
+    if channel_id:
+        clauses.append("channel_id=?")
+        params.append(int(channel_id))
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    order = "ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?"
+    params.append(max(1, min(500, int(limit))))
+    rows = db_query(f"SELECT * FROM jobs{where} {order}", tuple(params))
+    return [row_to_job(r, include_output=False) for r in rows]
+
+
+def get_job(job_id: str, include_output: bool = True) -> dict | None:
+    rows = db_query("SELECT * FROM jobs WHERE id=?", (job_id,))
+    if not rows:
+        return None
+    return row_to_job(rows[0], include_output=include_output)
+
+
+# ---------------------------------------------------------------------------
+# Postgres access (read-only) and account helpers
+# ---------------------------------------------------------------------------
+
+ACCOUNT_COLS_SQL = """
+a.id, a.name, a.platform, a.type, a.status, a.schedulable, a.error_message,
+a.expires_at, a.rate_limit_reset_at, a.overload_until, a.temp_unschedulable_until,
+a.credentials, a.extra, a.proxy_id,
+p.protocol AS proxy_protocol, p.host AS proxy_host, p.port AS proxy_port,
+p.username AS proxy_username, p.password AS proxy_password, p.status AS proxy_status
+"""
+
+
+def pg_json_rows(sql_body: str, timeout: int = 20) -> list[dict]:
+    sql = f"BEGIN READ ONLY;\nSET LOCAL statement_timeout='12s';\n{sql_body.rstrip().rstrip(';')};\nCOMMIT;"
+    result = subprocess.run(
+        ["docker", "exec", "-i", POSTGRES_CONTAINER, "psql", "-X", "-q", "-A", "-t",
+         "-v", "ON_ERROR_STOP=1", "-U", DB_USER, "-d", DB_NAME],
+        input=sql, text=True, capture_output=True, timeout=timeout, check=False,
+    )
+    if result.returncode:
+        lines = [ln for ln in (result.stderr or "").splitlines() if ln.strip()]
+        err_line = next((ln for ln in lines if "ERROR:" in ln), lines[0] if lines else "database query failed")
+        raise RuntimeError(err_line[:300])
+    rows = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{") or line.startswith("["):
+            rows.append(json.loads(line))
+    return rows
+
+
+ACCOUNTS_CACHE: list = []
+
+
+def fetch_accounts_raw() -> list[dict]:
+    # Short single-flight cache so concurrent browser polling does not spawn many psql clients.
+    now = time.monotonic()
+    with CACHE_LOCK:
+        if ACCOUNTS_CACHE and ACCOUNTS_CACHE[0] > now:
+            return ACCOUNTS_CACHE[1]
+    rows = pg_json_rows(
+        f"SELECT row_to_json(t)::text FROM (SELECT {ACCOUNT_COLS_SQL} FROM accounts a "
+        "LEFT JOIN proxies p ON p.id = a.proxy_id WHERE a.deleted_at IS NULL ORDER BY a.id DESC) t"
+    )
+    with CACHE_LOCK:
+        ACCOUNTS_CACHE[:] = [now + 3.0, rows]
+    return rows
+
+
+def fetch_account_raw(account_id: int) -> dict | None:
+    rows = pg_json_rows(
+        f"SELECT row_to_json(t)::text FROM (SELECT {ACCOUNT_COLS_SQL} FROM accounts a "
+        f"LEFT JOIN proxies p ON p.id = a.proxy_id WHERE a.id = {int(account_id)} AND a.deleted_at IS NULL) t"
+    )
+    return rows[0] if rows else None
+
+
+def account_status_label(acc: dict) -> tuple[str, str]:
+    status = str(acc.get("status") or "")
+    sched = bool(acc.get("schedulable"))
+    now_s = time.time()
+    reset_at = acc.get("rate_limit_reset_at")
+    if status == "disabled":
+        return "已禁用", "disabled"
+    if status == "error":
+        return "异常", "error"
+    if status != "active":
+        return (status or "未知"), "disabled"
+    if reset_at:
+        try:
+            from datetime import datetime
+            ts = datetime.fromisoformat(str(reset_at).replace("Z", "+00:00")).timestamp()
+            if ts > now_s:
+                return "限流中", "warn"
+        except ValueError:
+            pass
+    if not sched:
+        return "不可调度", "muted"
+    return "正常启用", "ok"
+
+
+def public_channel(acc: dict) -> dict:
+    label, tone = account_status_label(acc)
+    creds = acc.get("credentials") if isinstance(acc.get("credentials"), dict) else {}
+    mapping = creds.get("model_mapping") if isinstance(creds.get("model_mapping"), dict) else {}
+    enabled = str(acc.get("status")) == "active" and bool(acc.get("schedulable"))
+    return {
+        "id": int(acc["id"]),
+        "name": str(acc.get("name") or f"#{acc['id']}"),
+        "platform": str(acc.get("platform") or ""),
+        "type": str(acc.get("type") or ""),
+        "status": str(acc.get("status") or ""),
+        "schedulable": bool(acc.get("schedulable")),
+        "enabled": enabled,
+        "status_label": label,
+        "status_tone": tone,
+        "base_url": str(creds.get("base_url") or ""),
+        "has_mapping": bool(mapping),
+        "mapping_count": len(mapping),
+        "proxy_id": acc.get("proxy_id"),
+        "has_proxy": bool(acc.get("proxy_id")),
+        "has_api_key": bool(creds.get("api_key") or creds.get("access_token")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Job queue, workers and scheduler
+# ---------------------------------------------------------------------------
+
+def enqueue_job(
+    account: dict,
+    model: str,
+    api_type: str,
+    prompt_preset: str,
+    prompt: str,
+    max_tokens: int,
+    apply_mapping: bool,
+    source: str = "manual",
+    schedule_id: int | None = None,
+) -> dict:
+    job_id = uuid.uuid4().hex[:12]
+    now = time.time()
+    preset = PRESETS.get(prompt_preset, PRESETS["custom"])
+    with DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO jobs (id, channel_id, channel_name, platform, account_status, schedulable, "
+                "requested_model, api_type, prompt_preset, prompt_kind, prompt, max_tokens, apply_mapping, "
+                "source, schedule_id, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?)",
+                (
+                    job_id, int(account["id"]), str(account.get("name") or ""), str(account.get("platform") or ""),
+                    str(account.get("status") or ""), 1 if account.get("schedulable") else 0,
+                    model, api_type, prompt_preset if prompt_preset in PRESETS else "custom", preset["kind"],
+                    prompt, max_tokens, 1 if apply_mapping else 0, source, schedule_id, now,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    CANCEL_EVENTS[job_id] = threading.Event()
+    with QUEUE_COND:
+        QUEUE.append(job_id)
+        QUEUE_COND.notify()
+    return get_job(job_id, include_output=False)
+
+
+def _run_worker_job(job_id: str) -> None:
+    rows = db_query("SELECT * FROM jobs WHERE id=?", (job_id,))
+    if not rows or rows[0]["status"] != "queued":
+        CANCEL_EVENTS.pop(job_id, None)
+        return
+    cancel_event = CANCEL_EVENTS.get(job_id) or threading.Event()
+    CANCEL_EVENTS[job_id] = cancel_event
+    now = time.time()
+    db_execute("UPDATE jobs SET status='running', started_at=? WHERE id=? AND status='queued'", (now, job_id))
+    fresh = db_query("SELECT status FROM jobs WHERE id=?", (job_id,))
+    if not fresh or fresh[0]["status"] != "running":
+        CANCEL_EVENTS.pop(job_id, None)
+        return
+
+    row = rows[0]
+    account = fetch_account_raw(int(row["channel_id"]))
+    if not account:
+        err = "该渠道（账号）已不存在或已被删除"
+        db_execute("UPDATE jobs SET status='failed', error=?, finished_at=? WHERE id=?", (err, time.time(), job_id))
+        CANCEL_EVENTS.pop(job_id, None)
+        return
+    account["_apply_mapping"] = bool(row["apply_mapping"])
+
+    last_db_flush = [0.0]
+
+    def on_progress(text: str, reasoning: str, meta: dict) -> None:
+        LIVE[job_id] = {"output": text, "reasoning": reasoning, "meta": meta, "ts": time.time()}
+        now_m = time.monotonic()
+        if now_m - last_db_flush[0] >= 1.5:
+            last_db_flush[0] = now_m
+            db_execute(
+                "UPDATE jobs SET output=?, reasoning=?, ttft_ms=COALESCE(?, ttft_ms), resolved_api_type=? WHERE id=?",
+                (text, reasoning[:50000], meta.get("ttft_ms"), meta.get("resolved_api_type") or "", job_id),
+            )
+
+    LIVE[job_id] = {"output": "", "reasoning": "", "meta": {}, "ts": time.time()}
+    try:
+        result = run_upstream_test(
+            account=account,
+            model=row["requested_model"],
+            api_type=row["api_type"],
+            prompt=row["prompt"],
+            max_tokens=int(row["max_tokens"]),
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            timeout_seconds=int(os.environ.get("SUB2API_INTEL_TIMEOUT", "360")),
+            idle_timeout_seconds=45,
+        )
+        meta = {
+            "status": "completed",
+            "tool_called": result.get("tool_called", False),
+            "truncated": result.get("truncated", False),
+            "prompt": row["prompt"],
+        }
+        verdict = analyze_result(row["prompt_kind"], result["output"], result["reasoning"], meta)
+        db_execute(
+            "UPDATE jobs SET status='completed', output=?, reasoning=?, http_status=?, ttft_ms=?, duration_ms=?, "
+            "usage_json=?, verdict_json=?, tool_called=?, upstream_model=?, resolved_api_type=?, finished_at=? WHERE id=?",
+            (
+                result["output"], result["reasoning"][:100000], result["http_status"], result["ttft_ms"],
+                result["duration_ms"], json.dumps(result["usage"]), json.dumps(verdict, ensure_ascii=False),
+                1 if result.get("tool_called") else 0, result["upstream_model"],
+                result["resolved_api_type"], time.time(), job_id,
+            ),
+        )
+    except TestCancelled:
+        live = LIVE.get(job_id, {})
+        out = live.get("output", "")
+        verdict = analyze_result(row["prompt_kind"], out, live.get("reasoning", ""), {"status": "cancelled", "prompt": row["prompt"]})
+        db_execute(
+            "UPDATE jobs SET status='cancelled', output=?, reasoning=?, finished_at=?, verdict_json=? WHERE id=?",
+            (out, live.get("reasoning", "")[:50000], time.time(), json.dumps(verdict, ensure_ascii=False), job_id),
+        )
+    except UpstreamFailure as exc:
+        live = LIVE.get(job_id, {})
+        out = live.get("output", "")
+        verdict = analyze_result(row["prompt_kind"], out, live.get("reasoning", ""), {"status": "failed", "error": str(exc), "prompt": row["prompt"]})
+        db_execute(
+            "UPDATE jobs SET status='failed', error=?, output=?, http_status=?, duration_ms=?, finished_at=?, verdict_json=? WHERE id=?",
+            (str(exc)[:4000], out, getattr(exc, "status", None), int((time.time() - (row["created_at"] or time.time())) * 1000),
+             time.time(), json.dumps(verdict, ensure_ascii=False), job_id),
+        )
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        verdict = analyze_result(row["prompt_kind"], "", "", {"status": "failed", "error": err, "prompt": row["prompt"]})
+        db_execute(
+            "UPDATE jobs SET status='failed', error=?, finished_at=?, verdict_json=? WHERE id=?",
+            (err[:1000], time.time(), json.dumps(verdict, ensure_ascii=False), job_id),
+        )
+    finally:
+        LIVE.pop(job_id, None)
+        CANCEL_EVENTS.pop(job_id, None)
+        if row["schedule_id"]:
+            last = db_query("SELECT id, status, verdict_json FROM jobs WHERE id=?", (job_id,))
+            db_execute("UPDATE schedules SET last_job_id=? WHERE id=?", (job_id, int(row["schedule_id"])))
+        prune_history()
+
+
+def worker_loop() -> None:
+    while True:
+        with QUEUE_COND:
+            while not QUEUE:
+                QUEUE_COND.wait(timeout=5)
+            job_id = QUEUE.popleft()
+        try:
+            _run_worker_job(job_id)
+        except Exception as exc:  # noqa: BLE001
+            print(f"worker error: {type(exc).__name__}: {exc}", flush=True)
+
+
+def prune_history() -> None:
+    db_execute(
+        "DELETE FROM jobs WHERE status IN ('completed','failed','cancelled') AND id NOT IN "
+        "(SELECT id FROM jobs WHERE status IN ('completed','failed','cancelled') "
+        "ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?)",
+        (KEEP_COMPLETED,),
+    )
+
+
+def compute_prompt_for(preset_id: str, custom_prompt: str = "") -> tuple[str, str, str]:
+    preset = PRESETS.get(preset_id, PRESETS["custom"])
+    if preset_id == "custom":
+        return (custom_prompt or "").strip(), "custom", "custom"
+    text = (custom_prompt or "").strip() or preset["prompt"]
+    return text, preset_id, preset["kind"]
+
+
+def scheduler_loop() -> None:
+    while True:
+        try:
+            now = time.time()
+            due = db_query("SELECT * FROM schedules WHERE enabled=1 AND next_run_at <= ? ORDER BY next_run_at LIMIT 20", (now,))
+            for sched in due:
+                # Advance next_run_at first to prevent duplicate fires if enqueue is slow.
+                interval_s = int(sched["interval_minutes"]) * 60
+                db_execute(
+                    "UPDATE schedules SET last_run_at=?, next_run_at=?, updated_at=? WHERE id=?",
+                    (now, now + interval_s, now, int(sched["id"])),
+                )
+                running_for_sched = db_query(
+                    "SELECT 1 FROM jobs WHERE schedule_id=? AND status IN ('queued','running') LIMIT 1",
+                    (int(sched["id"]),),
+                )
+                if running_for_sched:
+                    continue
+                account = fetch_account_raw(int(sched["channel_id"]))
+                if not account:
+                    continue
+                prompt, preset_id, _ = compute_prompt_for(sched["prompt_preset"], sched["custom_prompt"])
+                if not prompt:
+                    continue
+                job = enqueue_job(
+                    account=account, model=sched["model"], api_type=sched["api_type"],
+                    prompt_preset=preset_id, prompt=prompt, max_tokens=int(sched["max_tokens"]),
+                    apply_mapping=True, source="schedule", schedule_id=int(sched["id"]),
+                )
+                db_execute("UPDATE schedules SET last_job_id=? WHERE id=?", (job["id"], int(sched["id"])))
+        except Exception as exc:  # noqa: BLE001
+            print(f"scheduler error: {type(exc).__name__}: {exc}", flush=True)
+        time.sleep(10)
+
+
+# ---------------------------------------------------------------------------
+# Model listing & token/preview signing helpers
+# ---------------------------------------------------------------------------
+
+def fetch_channel_models(channel_id: int, auth_header: str, force: bool = False) -> dict:
+    if not force:
+        with CACHE_LOCK:
+            cached = MODEL_CACHE.get(channel_id)
+            if cached and cached[0] > time.monotonic():
+                return cached[1]
+    account = fetch_account_raw(channel_id)
+    if not account:
+        raise RuntimeError("渠道不存在或已删除")
+    models: set[str] = set()
+    sources: list[str] = []
+
+    # 1. Sub2API's own admin model endpoint (respects account model capabilities).
+    req = urllib.request.Request(
+        f"{SUB2API_INTERNAL}/api/v1/admin/accounts/{channel_id}/models",
+        headers={"Authorization": auth_header, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.load(resp)
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, list):
+                for item in data:
+                    mid = item.get("id") if isinstance(item, dict) else str(item)
+                    if isinstance(mid, str) and mid.strip() and "*" not in mid:
+                        models.add(mid.strip())
+            if models:
+                sources.append("sub2api")
+    except Exception:
+        pass
+
+    # 2. Direct upstream /models via account credentials and proxy.
+    creds = account.get("credentials") if isinstance(account.get("credentials"), dict) else {}
+    base_url = str(creds.get("base_url") or "").strip().rstrip("/")
+    token = str(creds.get("api_key") or creds.get("access_token") or "").strip()
+    if base_url and token and len(models) < 120:
+        proxy = None
+        if account.get("proxy_protocol") and account.get("proxy_host") and account.get("proxy_port"):
+            proxy = {
+                "protocol": account.get("proxy_protocol"), "host": account.get("proxy_host"),
+                "port": account.get("proxy_port"), "username": account.get("proxy_username"),
+                "password": account.get("proxy_password"),
+            }
+        models_url = (base_url if base_url.endswith("/models") else base_url + ("/models" if base_url.endswith("/v1") else "/v1/models"))
+        try:
+            h = _open_url(models_url, "GET", {"Accept": "application/json", "Authorization": f"Bearer {token}"}, None, proxy, 8)
+            try:
+                if h.resp.status == 200:
+                    body = json.loads(h.resp.read(8 * 1024 * 1024).decode("utf-8", "replace"))
+                    for item in body.get("data") or []:
+                        mid = item.get("id") if isinstance(item, dict) else str(item)
+                        if isinstance(mid, str) and mid.strip() and "*" not in mid:
+                            models.add(mid.strip())
+                    sources.append("upstream")
+            finally:
+                h.resp.close()
+                h.conn.close()
+        except Exception:
+            pass
+
+    # 3. Account model_mapping keys and concrete values.
+    mapping = creds.get("model_mapping") if isinstance(creds.get("model_mapping"), dict) else {}
+    for k, v in mapping.items():
+        if isinstance(k, str) and k.strip() and "*" not in k:
+            models.add(k.strip())
+        if isinstance(v, str) and v.strip() and "*" not in v:
+            models.add(v.strip())
+    if mapping:
+        sources.append("mapping")
+
+    sorted_models = sorted(models, key=lambda s: (0 if not s.lower().startswith(("gpt-image", "dall-e", "tts", "whisper")) else 1, s.lower()))
+    value = {"models": sorted_models, "mapping": mapping, "sources": sources or ["custom_only"]}
+    with CACHE_LOCK:
+        MODEL_CACHE[channel_id] = (time.monotonic() + 180, value)
+    return value
+
+
+def make_preview_ticket(job_id: str, ttl: int = 900) -> str:
+    exp = int(time.time()) + ttl
+    msg = f"{job_id}.{exp}".encode("ascii")
+    sig = base64.urlsafe_b64encode(hmac.new(SECRET_KEY, msg, hashlib.sha256).digest()[:16]).rstrip(b"=").decode()
+    return f"{exp}.{sig}"
+
+
+def verify_preview_ticket(job_id: str, ticket: str) -> bool:
+    try:
+        exp_s, sig = ticket.split(".", 1)
+        exp = int(exp_s)
+    except (ValueError, AttributeError):
+        return False
+    if exp < time.time() or exp > time.time() + 3600:
+        return False
+    expected = make_preview_ticket(job_id, ttl=exp - int(time.time())).split(".", 1)[1]
+    return hmac.compare_digest(expected, sig)
+
+
+def is_admin(token: str) -> bool:
+    if not token or len(token) > 8192:
+        return False
+    key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    with CACHE_LOCK:
+        cached = AUTH_CACHE.get(key)
+        if cached and cached[0] > now:
+            return True
+    try:
+        req = urllib.request.Request(AUTH_URL, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            payload = json.load(resp)
+            user = payload.get("data") if isinstance(payload, dict) else {}
+            ok = resp.status == 200 and isinstance(user, dict) and user.get("role") == "admin" and user.get("status") == "active"
+    except Exception:
+        ok = False
+    with CACHE_LOCK:
+        if len(AUTH_CACHE) > 512:
+            AUTH_CACHE.clear()
+        AUTH_CACHE[key] = (now + (60 if ok else 2), ok)
+    return ok
+
+
+def frame_ancestors(query: str) -> str:
+    origins = {"'self'", FRAME_ORIGIN}
+    for item in FRAME_ANCESTORS:
+        if re.fullmatch(r"https?://(?:\*\.)?[A-Za-z0-9.-]+(?::[0-9]{1,5})?", item):
+            origins.add(item)
+    params = parse_qs(query or "")
+    for key in ("src_host", "src_url", "parent"):
+        for raw in params.get(key, []):
+            try:
+                parsed = urlsplit(raw.strip())
+                if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username:
+                    origins.add(urlunsplit((parsed.scheme, parsed.netloc, "", "", "")))
+            except ValueError:
+                continue
+    return " ".join(sorted(origins))
+
+
+def send_json(handler: BaseHTTPRequestHandler, status: int, value: dict) -> None:
+    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    compressed = "gzip" in handler.headers.get("Accept-Encoding", "").lower() and len(payload) >= 1024
+    if compressed:
+        payload = gzip.compress(payload, compresslevel=4)
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(payload)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Vary", "Accept-Encoding")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    if compressed:
+        handler.send_header("Content-Encoding", "gzip")
+    handler.end_headers()
+    handler.wfile.write(payload)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Sub2APIIntelTest/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, _format: str, *_args: object) -> None:
+        return
+
+    def _read_json(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length < 0 or length > 2 * 1024 * 1024:
+            send_json(self, 413, {"message": "请求体过大"})
+            return None
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            send_json(self, 400, {"message": "JSON 格式无效"})
+            return None
+        if not isinstance(data, dict):
+            send_json(self, 400, {"message": "请求体必须是 JSON 对象"})
+            return None
+        return data
+
+    def _authorize(self) -> str | None:
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not token or not is_admin(token):
+            send_json(self, 401, {"message": "需要管理员登录态，请从 Sub2API 后台菜单进入本页"})
+            return None
+        return auth
+
+    @staticmethod
+    def _strip_prefix(path: str) -> str:
+        for p in API_PATH_PREFIXES:
+            if path == p:
+                return "/api"
+            if path.startswith(p + "/"):
+                return "/api" + path[len(p):]
+        for p in PATH_PREFIXES:
+            if path == p:
+                return "/"
+            if path.startswith(p + "/"):
+                return path[len(p):] or "/"
+        return path
+
+    def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
+        path = self._strip_prefix(parsed.path)
+        params = parse_qs(parsed.query)
+        if path in ("/healthz", "/intel-test/healthz"):
+            send_json(self, 200, {"ok": True, "workers": WORKERS})
+            return
+        if path in ("/favicon.ico", "/intel-test/favicon.ico"):
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.startswith("/preview/"):
+            job_id = path.split("/", 2)[2]
+            ticket = params.get("ticket", [""])[0]
+            if not verify_preview_ticket(job_id, ticket):
+                send_json(self, 403, {"message": "预览链接已过期，请刷新后重试"})
+                return
+            job = get_job(job_id, include_output=True)
+            if not job:
+                send_json(self, 404, {"message": "记录不存在"})
+                return
+            html = preview_document(job.get("output") or "", job.get("prompt_kind") or "custom")
+            payload = html.encode("utf-8")
+            ancestors = frame_ancestors(parsed.query)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "img-src data: blob:; font-src data:; connect-src 'none'; frame-ancestors " + ancestors,
+            )
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if not path.startswith("/api"):
+            self._serve_static(path, parsed.query)
+            return
+
+        if not self._authorize():
+            return
+
+        try:
+            if path == "/api/overview":
+                self._get_overview(params)
+            elif path == "/api/jobs":
+                status = params.get("status", [""])[0]
+                statuses = tuple(s for s in status.split(",") if s in ("queued", "running", "completed", "failed", "cancelled")) or None
+                cid = int(params.get("channel_id", ["0"])[0] or 0) or None
+                limit = int(params.get("limit", ["100"])[0] or 100)
+                send_json(self, 200, {"jobs": list_jobs(statuses, cid, limit)})
+            elif path.startswith("/api/jobs/"):
+                job_id = path.rsplit("/", 1)[-1]
+                job = get_job(job_id, include_output=True)
+                if not job:
+                    send_json(self, 404, {"message": "任务不存在"})
+                    return
+                ticket = make_preview_ticket(job_id)
+                job["preview_url"] = f"{PUBLIC_PREFIX}/preview/{job_id}?ticket={ticket}"
+                send_json(self, 200, {"job": job})
+            elif path.startswith("/api/channels/") and path.endswith("/models"):
+                cid = int(path.split("/")[3])
+                force = params.get("force", [""])[0] == "1"
+                data = fetch_channel_models(cid, self.headers.get("Authorization", ""), force=force)
+                send_json(self, 200, data)
+            elif path == "/api/schedules":
+                rows = db_query("SELECT * FROM schedules ORDER BY enabled DESC, next_run_at ASC")
+                items = []
+                for r in rows:
+                    d = dict(r)
+                    j = db_query("SELECT status, verdict_json, finished_at FROM jobs WHERE id=?", (d["last_job_id"],))
+                    if j:
+                        vj = json.loads(j[0]["verdict_json"] or "{}")
+                        d["last_job_status"] = j[0]["status"]
+                        d["last_job_verdict_label"] = vj.get("label", "")
+                        d["last_job_finished_at"] = j[0]["finished_at"]
+                    items.append(d)
+                send_json(self, 200, {"schedules": items})
+            else:
+                send_json(self, 404, {"message": "接口不存在"})
+        except ValueError as exc:
+            send_json(self, 400, {"message": str(exc) or "参数格式错误"})
+        except Exception as exc:  # noqa: BLE001
+            print(f"GET {path} failed: {type(exc).__name__}: {exc}", flush=True)
+            send_json(self, 502, {"message": f"读取失败：{str(exc)[:200]}"})
+
+    def _get_overview(self, params: dict[str, list[str]]) -> None:
+        accounts = fetch_accounts_raw()
+        channels = [public_channel(a) for a in accounts]
+        running = list_jobs(("queued", "running"), limit=100)
+        limit = int(params.get("history_limit", ["80"])[0] or 80)
+        history = list_jobs(("completed", "failed", "cancelled"), limit=limit)
+        srows = db_query("SELECT * FROM schedules ORDER BY enabled DESC, next_run_at ASC")
+        schedules = []
+        for r in srows:
+            d = dict(r)
+            ch_name = next((c["name"] for c in channels if c["id"] == d["channel_id"]), f"已删除渠道 #{d['channel_id']}")
+            d["channel_name"] = ch_name
+            if d["last_job_id"]:
+                j = db_query("SELECT status, verdict_json FROM jobs WHERE id=?", (d["last_job_id"],))
+                if j:
+                    d["last_job_status"] = j[0]["status"]
+                    try:
+                        d["last_job_verdict_label"] = json.loads(j[0]["verdict_json"] or "{}").get("label", "")
+                    except ValueError:
+                        d["last_job_verdict_label"] = ""
+            schedules.append(d)
+        stats = {
+            "running": sum(1 for j in running if j["status"] == "running"),
+            "queued": sum(1 for j in running if j["status"] == "queued"),
+            "schedules_enabled": sum(1 for s in schedules if s["enabled"]),
+            "channels_total": len(channels),
+        }
+        send_json(self, 200, {
+            "channels": channels,
+            "running": running,
+            "history": history,
+            "schedules": schedules,
+            "stats": stats,
+            "presets": PRESETS,
+            "api_types": API_TYPES,
+        })
+
+    def _serve_static(self, path: str, query: str) -> None:
+        asset = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
+        if asset not in ("index.html", "app.js", "styles.css"):
+            send_json(self, 404, {"message": "not found"})
+            return
+        try:
+            payload = (ROOT / asset).read_bytes()
+        except OSError:
+            send_json(self, 500, {"message": "页面资源不可用"})
+            return
+        ctype = mimetypes.guess_type(asset)[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", f"{ctype}; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+            "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-src 'self' about:; frame-ancestors "
+            + frame_ancestors(query),
+        )
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self) -> None:
+        parsed = urlsplit(self.path)
+        path = self._strip_prefix(parsed.path)
+        auth_header = self._authorize()
+        if not auth_header:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        try:
+            if path == "/api/jobs":
+                self._post_jobs(body)
+            elif path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                job_id = path.split("/")[3]
+                self._post_cancel(job_id)
+            elif path.startswith("/api/jobs/") and path.endswith("/review"):
+                job_id = path.split("/")[3]
+                rating = str(body.get("manual_rating", "") or "")
+                if rating not in ("", "good", "slight", "severe"):
+                    raise ValueError("manual_rating 必须是 good/slight/severe 之一")
+                note = str(body.get("manual_note", "") or "")[:2000]
+                n = db_execute("UPDATE jobs SET manual_rating=?, manual_note=? WHERE id=?", (rating, note, job_id))
+                if not n:
+                    send_json(self, 404, {"message": "任务不存在"})
+                    return
+                send_json(self, 200, {"job": get_job(job_id, include_output=True)})
+            elif path == "/api/history/clear":
+                cid = body.get("channel_id")
+                if cid:
+                    n = db_execute("DELETE FROM jobs WHERE status IN ('completed','failed','cancelled') AND channel_id=?", (int(cid),))
+                else:
+                    n = db_execute("DELETE FROM jobs WHERE status IN ('completed','failed','cancelled')")
+                send_json(self, 200, {"deleted": n})
+            elif path == "/api/schedules":
+                self._post_schedule(body)
+            elif path.startswith("/api/schedules/") and path.endswith("/run"):
+                sid = int(path.split("/")[3])
+                self._run_schedule_now(sid)
+            else:
+                send_json(self, 404, {"message": "接口不存在"})
+        except ValueError as exc:
+            send_json(self, 400, {"message": str(exc) or "参数校验失败"})
+        except Exception as exc:  # noqa: BLE001
+            print(f"POST {path} failed: {type(exc).__name__}: {exc}", flush=True)
+            send_json(self, 502, {"message": f"操作失败：{str(exc)[:200]}"})
+
+    def do_DELETE(self) -> None:
+        path = self._strip_prefix(urlsplit(self.path).path)
+        if not self._authorize():
+            return
+        try:
+            if path.startswith("/api/jobs/"):
+                job_id = path.rsplit("/", 1)[-1]
+                rows = db_query("SELECT status FROM jobs WHERE id=?", (job_id,))
+                if not rows:
+                    send_json(self, 404, {"message": "任务不存在"})
+                    return
+                if rows[0]["status"] in ("queued", "running"):
+                    send_json(self, 409, {"message": "任务仍在执行，请先取消"})
+                    return
+                db_execute("DELETE FROM jobs WHERE id=?", (job_id,))
+                send_json(self, 200, {"deleted": True})
+            elif path.startswith("/api/schedules/"):
+                sid = int(path.rsplit("/", 1)[-1])
+                db_execute("DELETE FROM schedules WHERE id=?", (sid,))
+                send_json(self, 200, {"deleted": True})
+            else:
+                send_json(self, 404, {"message": "接口不存在"})
+        except ValueError as exc:
+            send_json(self, 400, {"message": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            send_json(self, 502, {"message": f"删除失败：{str(exc)[:200]}"})
+
+    def _post_jobs(self, body: dict) -> None:
+        raw_ids = body.get("channel_ids")
+        if not raw_ids:
+            raw_ids = [body.get("channel_id")]
+        channel_ids = []
+        for value in raw_ids:
+            try:
+                cid = int(value)
+            except (TypeError, ValueError):
+                continue
+            if cid > 0 and cid not in channel_ids:
+                channel_ids.append(cid)
+        if not channel_ids:
+            raise ValueError("请至少选择一个渠道")
+        if len(channel_ids) > 30:
+            raise ValueError("单次最多同时提交 30 个渠道")
+
+        model = str(body.get("model") or "").strip()
+        if not model or len(model) > 200:
+            raise ValueError("请填写有效的模型名称（或自定义模型名）")
+        api_type = str(body.get("api_type") or "auto")
+        if api_type not in API_TYPES:
+            raise ValueError("不支持的测试接口类型")
+        prompt_preset = str(body.get("prompt_preset") or "ascii_pet")
+        if prompt_preset not in PRESETS:
+            raise ValueError("未知的提示词模板")
+        prompt = str(body.get("prompt") if body.get("prompt") is not None else "").strip()
+        if not prompt:
+            prompt = PRESETS[prompt_preset]["prompt"]
+        if prompt_preset == "custom" and not prompt:
+            raise ValueError("自定义提示词不能为空")
+        if len(prompt) > 50000:
+            raise ValueError("提示词长度不能超过 50000 字符")
+        try:
+            max_tokens = int(body.get("max_tokens") or 8192)
+        except (TypeError, ValueError):
+            raise ValueError("max_tokens 必须是整数")
+        max_tokens = max(64, min(32768, max_tokens))
+        apply_mapping = body.get("apply_mapping", True)
+        apply_mapping = bool(apply_mapping)
+
+        accounts = {int(a["id"]): a for a in fetch_accounts_raw() if int(a["id"]) in channel_ids}
+        missing = [cid for cid in channel_ids if cid not in accounts]
+        if missing:
+            raise ValueError(f"渠道不存在或已删除：{missing}")
+
+        created = []
+        for cid in channel_ids:
+            created.append(enqueue_job(
+                account=accounts[cid], model=model, api_type=api_type, prompt_preset=prompt_preset,
+                prompt=prompt, max_tokens=max_tokens, apply_mapping=apply_mapping,
+            ))
+        send_json(self, 200, {"jobs": created, "count": len(created)})
+
+    def _post_cancel(self, job_id: str) -> None:
+        rows = db_query("SELECT status FROM jobs WHERE id=?", (job_id,))
+        if not rows:
+            send_json(self, 404, {"message": "任务不存在"})
+            return
+        status = rows[0]["status"]
+        if status not in ("queued", "running"):
+            send_json(self, 200, {"job": get_job(job_id, include_output=False)})
+            return
+        ev = CANCEL_EVENTS.get(job_id)
+        if ev is not None:
+            ev.set()
+        # If still queued (not picked up by a worker), mark cancelled right away.
+        now_c = time.time()
+        n = db_execute(
+            "UPDATE jobs SET status='cancelled', finished_at=?, duration_ms=NULL, verdict_json=? WHERE id=? AND status='queued'",
+            (now_c, json.dumps({"level": "warn", "label": "已取消", "summary": "排队时被取消", "flags": [], "metrics": {}}, ensure_ascii=False), job_id),
+        )
+        if not n:
+            # Running: worker will observe cancel_event shortly; also do not force status so partial output is saved by worker.
+            send_json(self, 200, {"job": get_job(job_id, include_output=False), "cancelling": True})
+            return
+        send_json(self, 200, {"job": get_job(job_id, include_output=False)})
+
+    def _post_schedule(self, body: dict) -> None:
+        try:
+            channel_id = int(body.get("channel_id") or 0)
+        except (TypeError, ValueError):
+            channel_id = 0
+        account = fetch_account_raw(channel_id) if channel_id > 0 else None
+        if not account:
+            raise ValueError("所选渠道不存在或已删除")
+        model = str(body.get("model") or "").strip()
+        if not model or len(model) > 200:
+            raise ValueError("定时任务必须指定模型")
+        api_type = str(body.get("api_type") or "auto")
+        if api_type not in API_TYPES:
+            raise ValueError("测试接口类型无效")
+        prompt_preset = str(body.get("prompt_preset") or "pelican_svg")
+        if prompt_preset not in PRESETS:
+            raise ValueError("提示词模板无效")
+        custom_prompt = str(body.get("custom_prompt") or body.get("prompt") or "")[:50000]
+        prompt, _, _ = compute_prompt_for(prompt_preset, custom_prompt)
+        if not prompt:
+            raise ValueError("自定义提示词不能为空")
+        try:
+            interval_minutes = int(body.get("interval_minutes") or 60)
+            max_tokens = int(body.get("max_tokens") or 8192)
+        except (TypeError, ValueError):
+            raise ValueError("间隔与 max_tokens 必须为整数")
+        if not (1 <= interval_minutes <= 10080):
+            raise ValueError("执行间隔需在 1 分钟到 7 天（10080 分钟）之间")
+        max_tokens = max(64, min(32768, max_tokens))
+        enabled = 1 if body.get("enabled", True) else 0
+        now = time.time()
+        sid = body.get("id")
+        if sid:
+            sid = int(sid)
+            old = db_query("SELECT * FROM schedules WHERE id=?", (sid,))
+            if not old:
+                send_json(self, 404, {"message": "定时计划不存在"})
+                return
+            next_run = now + interval_minutes * 60 if enabled else float(old[0]["next_run_at"])
+            db_execute(
+                "UPDATE schedules SET channel_id=?, enabled=?, interval_minutes=?, model=?, api_type=?, prompt_preset=?, "
+                "custom_prompt=?, max_tokens=?, next_run_at=?, updated_at=? WHERE id=?",
+                (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, next_run, now, sid),
+            )
+        else:
+            with DB_LOCK:
+                conn = _connect()
+                try:
+                    cur = conn.execute(
+                        "INSERT INTO schedules (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, "
+                        "custom_prompt, max_tokens, next_run_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (channel_id, enabled, interval_minutes, model, api_type, prompt_preset, custom_prompt, max_tokens, now + interval_minutes * 60, now, now),
+                    )
+                    conn.commit()
+                    sid = int(cur.lastrowid)
+                finally:
+                    conn.close()
+        send_json(self, 200, {"id": sid, "schedules": [dict(r) for r in db_query("SELECT * FROM schedules WHERE id=?", (sid,))]})
+
+    def _run_schedule_now(self, sid: int) -> None:
+        rows = db_query("SELECT * FROM schedules WHERE id=?", (sid,))
+        if not rows:
+            send_json(self, 404, {"message": "定时计划不存在"})
+            return
+        sched = rows[0]
+        account = fetch_account_raw(int(sched["channel_id"]))
+        if not account:
+            raise ValueError("该计划绑定的渠道已不存在")
+        prompt, preset_id, _ = compute_prompt_for(sched["prompt_preset"], sched["custom_prompt"])
+        job = enqueue_job(
+            account=account, model=sched["model"], api_type=sched["api_type"], prompt_preset=preset_id,
+            prompt=prompt, max_tokens=int(sched["max_tokens"]), apply_mapping=True,
+            source="schedule", schedule_id=sid,
+        )
+        now = time.time()
+        db_execute("UPDATE schedules SET last_run_at=?, next_run_at=?, last_job_id=?, updated_at=? WHERE id=?",
+                   (now, now + int(sched["interval_minutes"]) * 60, job["id"], now, sid))
+        send_json(self, 200, {"job": job})
+
+
+def main() -> None:
+    init_storage()
+    for idx in range(WORKERS):
+        threading.Thread(target=worker_loop, name=f"intel-worker-{idx}", daemon=True).start()
+    threading.Thread(target=scheduler_loop, name="intel-scheduler", daemon=True).start()
+    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
+    server.daemon_threads = True
+    print(f"sub2api-intel-test listening on {LISTEN_HOST}:{LISTEN_PORT}, workers={WORKERS}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

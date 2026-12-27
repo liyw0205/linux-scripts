@@ -31,8 +31,9 @@ Linux 运维脚本集合，主要面向 Debian / Ubuntu；部分脚本兼容其�
 | astr.sh | AstrBot 安装、更新和 screen 守护 | [docs/astrbot.md](docs/astrbot.md) |
 | napcat.sh | NapCat / LinuxQQ 安装和 screen 守护 | [docs/napcat.md](docs/napcat.md) |
 | newapi.sh | New API Docker Compose 服务栈管理 | [docs/newapi.md](docs/newapi.md) |
-| sub2api.sh | Sub2API Docker Compose、统计命令和模型状态页管理 | [docs/sub2api.md](docs/sub2api.md) |
+| sub2api.sh | Sub2API Docker Compose、统计命令、模型状态页和降智测试页管理 | [docs/sub2api.md](docs/sub2api.md) |
 | sub2api-model-status/ | Sub2API 模型状态页的服务端、前端和部署辅助文件 | [docs/sub2api-model-status.md](docs/sub2api-model-status.md) |
+| sub2api-intel-test/ | Sub2API 降智测试页（异步任务、历史、定时计划、沙箱预览） | [docs/sub2api-intel-test.md](docs/sub2api-intel-test.md) |
 
 ### 仓库维护
 

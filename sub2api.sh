@@ -18,6 +18,10 @@ MODEL_STATUS_MENU_URL="${SUB2API_MODEL_STATUS_MENU_URL:-}"
 SUB2API_PUBLIC_BASE_URL="${SUB2API_PUBLIC_BASE_URL:-${SUB2API_BASE_URL:-}}"
 MODEL_STATUS_NGINX_CONF="${SUB2API_MODEL_STATUS_NGINX_CONF:-/root/newapi-manual/inject/nginx.conf}"
 MODEL_STATUS_PORT="${SUB2API_MODEL_STATUS_PORT:-8162}"
+INTEL_TEST_MENU_URL="${SUB2API_INTEL_TEST_MENU_URL:-}"
+INTEL_TEST_NGINX_CONF="${SUB2API_INTEL_TEST_NGINX_CONF:-$MODEL_STATUS_NGINX_CONF}"
+INTEL_TEST_PORT="${SUB2API_INTEL_TEST_PORT:-8163}"
+INTEL_TEST_WORKERS="${SUB2API_INTEL_TEST_WORKERS:-4}"
 
 usage() {
   cat <<'EOF'
@@ -34,7 +38,10 @@ usage() {
     --account ID                只看指定账号 ID
   sub2api model-status-page     部署交互式模型状态页（筛选、渠道详情、时间状态条）
     --remove                    移除页面菜单和反向代理路由，保留部署文件和备份
-  sub2api deploy                将本脚本安装到系统命令 (默认 /usr/local/bin/sub2api)
+  sub2api intel-test-page       部署降智测试页（图标+菜单、后台异步测试、历史与定时计划）
+    --remove                    移除菜单、Nginx/Tunnel 路由并停止独立服务，保留历史数据
+    --skip-tunnel               不修改本地 Cloudflare Tunnel ingress 配置
+  sub2api deploy                安装本脚本和配套页面资源到系统目录 (默认 /usr/local/bin/sub2api)
 
 目录: 默认 /root/sub2api-manual，可用 SUB2API_APP_DIR 覆盖
 EOF
@@ -261,14 +268,17 @@ SQL
 }
 
 model_status_menu() {
+  local usage_details_url
   resolve_model_status_menu_url
-  status_psql -v action="$1" -v menu_url="$MODEL_STATUS_MENU_URL" <<'SQL'
+  usage_details_url="${MODEL_STATUS_MENU_URL%/}/usage-details"
+  status_psql -v action="$1" -v menu_url="$MODEL_STATUS_MENU_URL" -v details_url="$usage_details_url" <<'SQL'
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '10s';
 LOCK TABLE settings IN SHARE ROW EXCLUSIVE MODE;
 SELECT set_config('sub2api.model_status_action', :'action', true);
 SELECT set_config('sub2api.model_status_menu_url', :'menu_url', true);
+SELECT set_config('sub2api.usage_details_menu_url', :'details_url', true);
 DO $$
 DECLARE
   items jsonb;
@@ -276,6 +286,7 @@ DECLARE
   item jsonb;
   action text := current_setting('sub2api.model_status_action');
   menu_url text := current_setting('sub2api.model_status_menu_url');
+  details_url text := current_setting('sub2api.usage_details_menu_url');
 BEGIN
   SELECT value INTO original FROM settings WHERE key = 'custom_menu_items';
   items := CASE WHEN original IS NULL OR BTRIM(original) = '' THEN '[]'::jsonb ELSE original::jsonb END;
@@ -291,17 +302,25 @@ BEGIN
          AND COALESCE(item->>'url', '') !~ '^https?://[^/[:space:]]+/(sub2api-model-status|model-status)/?$' THEN
         RAISE EXCEPTION 'menu ID sub2api-model-status is already used by a different page';
       END IF;
+    ELSIF item->>'id' = 'sub2api-usage-details' THEN
+      IF COALESCE(item->>'url', '') !~ '^https?://[^/[:space:]]+/(sub2api-model-status|model-status)/usage-details/?$' THEN
+        RAISE EXCEPTION 'menu ID sub2api-usage-details is already used by a different page';
+      END IF;
     ELSIF item->>'page_slug' = 'sub2api-model-status'
-       OR item->>'url' = 'md:sub2api-model-status' THEN
+       OR item->>'url' = 'md:sub2api-model-status'
+       OR item->>'page_slug' = 'sub2api-usage-details'
+       OR item->>'url' = 'md:sub2api-usage-details'
+       OR item->>'url' IN (menu_url, details_url) THEN
       RAISE EXCEPTION 'another menu references this slug; resolve the collision before publishing account statistics';
     END IF;
   END LOOP;
 
   IF action = 'check' THEN
-    IF jsonb_array_length(items) >= 20 AND NOT EXISTS (
-      SELECT 1 FROM jsonb_array_elements(items) e WHERE e->>'id' = 'sub2api-model-status'
-    ) THEN
-      RAISE EXCEPTION 'custom_menu_items already has 20 entries';
+    IF jsonb_array_length(items) - (
+      SELECT COUNT(*) FROM jsonb_array_elements(items) e
+      WHERE e->>'id' IN ('sub2api-model-status', 'sub2api-usage-details')
+    ) + 1 > 20 THEN
+      RAISE EXCEPTION 'custom_menu_items has no room for the Sub2API model status entry';
     END IF;
     RETURN;
   END IF;
@@ -313,16 +332,20 @@ BEGIN
     ON CONFLICT (key) DO NOTHING;
   SELECT COALESCE(jsonb_agg(e ORDER BY ord), '[]'::jsonb)
     INTO items FROM jsonb_array_elements(items) WITH ORDINALITY AS entries(e, ord)
-    WHERE e->>'id' IS DISTINCT FROM 'sub2api-model-status';
+    WHERE e->>'id' IS DISTINCT FROM 'sub2api-model-status'
+      AND e->>'id' IS DISTINCT FROM 'sub2api-usage-details';
 
   IF action = 'register' THEN
-    IF jsonb_array_length(items) >= 20 THEN
-      RAISE EXCEPTION 'custom_menu_items already has 20 entries';
+    IF jsonb_array_length(items) + 1 > 20 THEN
+      RAISE EXCEPTION 'custom_menu_items has no room for the Sub2API model status entry';
     END IF;
-    items := items || jsonb_build_array(jsonb_build_object(
-      'id', 'sub2api-model-status', 'label', '模型状态', 'icon_svg', '',
-      'url', menu_url,
-      'visibility', 'admin', 'sort_order', 999, 'hide_open_button', true));
+    items := items || jsonb_build_array(
+      jsonb_build_object(
+        'id', 'sub2api-model-status', 'label', '模型状态', 'icon_svg',
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>',
+        'url', menu_url,
+        'visibility', 'admin', 'sort_order', 999, 'hide_open_button', true)
+    );
   ELSIF action <> 'remove' THEN
     RAISE EXCEPTION 'invalid menu action';
   END IF;
@@ -516,6 +539,315 @@ model_status_page_command() {
   install_model_status_ui
 }
 
+normalize_intel_test_menu_url() {
+  python3 - "$1" <<'PYURL'
+from urllib.parse import urlsplit, urlunsplit
+import ipaddress
+import sys
+
+raw = sys.argv[1].strip()
+try:
+    parsed = urlsplit(raw)
+    host = parsed.hostname
+    port = parsed.port
+except ValueError:
+    raise SystemExit(1)
+if parsed.scheme not in {"http", "https"} or not parsed.netloc or not host:
+    raise SystemExit(1)
+if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+    raise SystemExit(1)
+if parsed.path.rstrip("/") not in {"/intel-test", "/sub2api-intel-test"}:
+    raise SystemExit(1)
+try:
+    ipaddress.ip_address(host)
+except ValueError:
+    if any(ch.isspace() for ch in host) or "/" in host or "\\" in host:
+        raise SystemExit(1)
+if port is not None and not (1 <= port <= 65535):
+    raise SystemExit(1)
+origin = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+print(origin.rstrip("/") + "/intel-test")
+PYURL
+}
+
+resolve_intel_test_menu_url() {
+  local base raw
+  if [ -n "$INTEL_TEST_MENU_URL" ]; then
+    INTEL_TEST_MENU_URL="$(normalize_intel_test_menu_url "$INTEL_TEST_MENU_URL")" \
+      || die "SUB2API_INTEL_TEST_MENU_URL must be an HTTP(S) /intel-test URL"
+    return
+  fi
+
+  base="$SUB2API_PUBLIC_BASE_URL"
+  if [ -z "$base" ]; then
+    raw="$(setting_value api_base_url || true)"
+    raw="${raw#\"}"
+    raw="${raw%\"}"
+    base="$raw"
+  fi
+  base="$(normalize_public_base_url "$base" 2>/dev/null || true)"
+  [ -n "$base" ] || die "无法确定 Sub2API 公共地址，请设置 SUB2API_PUBLIC_BASE_URL 或 SUB2API_INTEL_TEST_MENU_URL"
+  INTEL_TEST_MENU_URL="$base/intel-test"
+}
+
+intel_test_menu() {
+  local action="$1"
+  resolve_intel_test_menu_url
+  status_psql -v action="$action" -v menu_url="$INTEL_TEST_MENU_URL" <<'SQLMENU'
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '10s';
+LOCK TABLE settings IN SHARE ROW EXCLUSIVE MODE;
+SELECT set_config('sub2api.intel_test_action', :'action', true);
+SELECT set_config('sub2api.intel_test_menu_url', :'menu_url', true);
+DO $$
+DECLARE
+  items jsonb;
+  original text;
+  item jsonb;
+  action text := current_setting('sub2api.intel_test_action');
+  menu_url text := current_setting('sub2api.intel_test_menu_url');
+  icon_svg text := '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/></svg>';
+BEGIN
+  SELECT value INTO original FROM settings WHERE key = 'custom_menu_items';
+  items := CASE WHEN original IS NULL OR BTRIM(original) = '' THEN '[]'::jsonb ELSE original::jsonb END;
+  IF jsonb_typeof(items) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'custom_menu_items must be an array; existing setting has not been changed';
+  END IF;
+  FOR item IN SELECT value FROM jsonb_array_elements(items) LOOP
+    IF jsonb_typeof(item) IS DISTINCT FROM 'object' THEN
+      RAISE EXCEPTION 'custom_menu_items contains a non-object entry';
+    END IF;
+    IF item->>'id' = 'sub2api-intel-test' THEN
+      IF item->>'url' IS DISTINCT FROM 'md:sub2api-intel-test'
+         AND COALESCE(item->>'url', '') !~ '^https?://[^/[:space:]]+/(sub2api-intel-test|intel-test)/?$' THEN
+        RAISE EXCEPTION 'menu ID sub2api-intel-test is already used by a different page';
+      END IF;
+    ELSIF item->>'page_slug' = 'sub2api-intel-test'
+       OR item->>'url' = 'md:sub2api-intel-test'
+       OR item->>'url' = menu_url THEN
+      RAISE EXCEPTION 'another menu references the intel-test page URL or slug';
+    END IF;
+  END LOOP;
+
+  IF action = 'check' THEN
+    IF jsonb_array_length(items) - (
+      SELECT COUNT(*) FROM jsonb_array_elements(items) e WHERE e->>'id' = 'sub2api-intel-test'
+    ) + 1 > 20 THEN
+      RAISE EXCEPTION 'custom_menu_items already has 20 entries';
+    END IF;
+    RETURN;
+  END IF;
+
+  INSERT INTO settings (key, value, updated_at)
+    VALUES ('sub2api_intel_test_menu_backup',
+      jsonb_build_object('existed', original IS NOT NULL, 'value', original)::text, NOW())
+    ON CONFLICT (key) DO NOTHING;
+  SELECT COALESCE(jsonb_agg(e ORDER BY ord), '[]'::jsonb)
+    INTO items FROM jsonb_array_elements(items) WITH ORDINALITY AS entries(e, ord)
+    WHERE e->>'id' IS DISTINCT FROM 'sub2api-intel-test';
+
+  IF action = 'register' THEN
+    IF jsonb_array_length(items) >= 20 THEN
+      RAISE EXCEPTION 'custom_menu_items already has 20 entries';
+    END IF;
+    items := items || jsonb_build_array(jsonb_build_object(
+      'id', 'sub2api-intel-test', 'label', '降智测试', 'icon_svg', icon_svg,
+      'url', menu_url,
+      'visibility', 'admin', 'sort_order', 1000, 'hide_open_button', true));
+  ELSIF action <> 'remove' THEN
+    RAISE EXCEPTION 'invalid intel-test menu action: %', action;
+  END IF;
+  IF original IS NULL OR COALESCE(NULLIF(BTRIM(original), ''), '[]')::jsonb IS DISTINCT FROM items THEN
+    INSERT INTO settings (key, value, updated_at) VALUES ('custom_menu_items', items::text, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;
+  END IF;
+END $$;
+COMMIT;
+SQLMENU
+}
+
+intel_test_asset_dir() {
+  local adjacent="$(cd "$(dirname "$SELF")" && pwd)/sub2api-intel-test"
+  if [ -n "${SUB2API_INTEL_TEST_ASSET_DIR:-}" ]; then
+    printf '%s\n' "$SUB2API_INTEL_TEST_ASSET_DIR"
+  elif [ -d "$adjacent" ]; then
+    printf '%s\n' "$adjacent"
+  else
+    printf '%s\n' "${SUB2API_INTEL_TEST_ASSET_INSTALL_DIR:-/usr/local/lib/sub2api/intel-test}"
+  fi
+}
+
+remove_intel_test_ui() {
+  local asset_dir host_name=""
+  asset_dir="$(intel_test_asset_dir)"
+  if resolve_intel_test_menu_url 2>/dev/null; then
+    host_name="$(model_status_menu_host "$INTEL_TEST_MENU_URL" 2>/dev/null || true)"
+  fi
+  if docker inspect "$POSTGRES_CONTAINER" >/dev/null 2>&1; then
+    if [ -n "$INTEL_TEST_MENU_URL" ]; then
+      intel_test_menu remove >/dev/null || echo "提示：菜单项移除未完成，请检查数据库" >&2
+      if [ -f "$asset_dir/refresh_menu.py" ]; then
+        python3 "$asset_dir/refresh_menu.py" || echo "提示：Sub2API 设置缓存稍后自动刷新" >&2
+      fi
+    fi
+  fi
+  systemctl disable --now sub2api-intel-test-ui.service >/dev/null 2>&1 || true
+  if [ -f "$INTEL_TEST_NGINX_CONF" ] && [ -f "$asset_dir/nginx_patch.py" ]; then
+    python3 "$asset_dir/nginx_patch.py" remove "$INTEL_TEST_NGINX_CONF"
+    if docker inspect new-api-proxy >/dev/null 2>&1; then
+      docker exec new-api-proxy nginx -t && docker exec new-api-proxy nginx -s reload
+    fi
+  fi
+  if [ -n "$host_name" ] && [ -f "$asset_dir/tunnel_patch.py" ] && [ "${SUB2API_INTEL_SKIP_TUNNEL:-0}" != "1" ]; then
+    python3 "$asset_dir/tunnel_patch.py" remove --domain "$host_name" || true
+  fi
+  echo "已移除降智测试菜单、Nginx/Tunnel 路由并停止独立测试服务；测试历史与备份保留在 $APP_DIR/intel-test/data。"
+}
+
+install_intel_test_ui() {
+  local skip_tunnel=0
+  if [ "${1:-}" = "--skip-tunnel" ]; then
+    skip_tunnel=1
+    shift
+  fi
+  [ "$#" -eq 0 ] || die "unknown intel-test-page option: $1"
+
+  local asset_dir target gateway file frame_origin server_name frame_ancestors
+  asset_dir="$(intel_test_asset_dir)"
+  target="$APP_DIR/intel-test"
+  [ -d "$asset_dir" ] || die "intel test assets not found: $asset_dir"
+  for file in server.py runner.py index.html app.js styles.css nginx_patch.py tunnel_patch.py refresh_menu.py; do
+    [ -f "$asset_dir/$file" ] || die "intel test asset is missing: $file"
+  done
+  command -v systemctl >/dev/null || die "systemd is required to run the intel test service"
+  command -v python3 >/dev/null || die "python3 is required"
+  require_stack
+  docker inspect sub2api >/dev/null 2>&1 || die "Sub2API container is missing"
+  docker inspect new-api-proxy >/dev/null 2>&1 || die "NewAPI proxy container is required to publish HTTPS routes"
+  [ -f "$INTEL_TEST_NGINX_CONF" ] || die "NewAPI Nginx config not found: $INTEL_TEST_NGINX_CONF"
+  docker inspect -f '{{.State.Running}}' sub2api | grep -qx true || die "Sub2API application container is not running"
+  docker inspect -f '{{.State.Running}}' new-api-proxy | grep -qx true || die "NewAPI proxy container is not running"
+  [[ "$INTEL_TEST_PORT" =~ ^[0-9]{1,5}$ ]] && (( INTEL_TEST_PORT > 0 && INTEL_TEST_PORT <= 65535 )) \
+    || die "SUB2API_INTEL_TEST_PORT must be between 1 and 65535"
+  [[ "$INTEL_TEST_WORKERS" =~ ^[0-9]{1,2}$ ]] && (( INTEL_TEST_WORKERS >= 1 && INTEL_TEST_WORKERS <= 16 )) \
+    || die "SUB2API_INTEL_TEST_WORKERS must be between 1 and 16"
+
+  gateway="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{println .Gateway}}{{end}}' new-api-proxy | awk 'NF {print; exit}')"
+  [[ "$gateway" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "cannot determine Docker network gateway for new-api-proxy"
+  [[ "$target" != *[[:space:]]* ]] || die "APP_DIR must not contain whitespace"
+
+  resolve_intel_test_menu_url
+  server_name="$(model_status_menu_host "$INTEL_TEST_MENU_URL")" || die "cannot determine intel test host"
+  frame_origin="$(model_status_menu_origin "$INTEL_TEST_MENU_URL")"
+
+  intel_test_menu check >/dev/null
+
+  install -d -m 0755 "$target"
+  install -d -m 0700 "$target/data"
+  for file in server.py runner.py index.html app.js styles.css nginx_patch.py tunnel_patch.py refresh_menu.py; do
+    install -m 0644 "$asset_dir/$file" "$target/$file"
+  done
+
+  frame_ancestors="${SUB2API_FRAME_ANCESTORS:-}"
+  if [ -z "$frame_ancestors" ] && [ -f /etc/systemd/system/sub2api-model-status-ui.service ]; then
+    frame_ancestors="$(sed -n 's/^Environment=SUB2API_FRAME_ANCESTORS=//p' /etc/systemd/system/sub2api-model-status-ui.service | head -n 1)"
+  fi
+  python3 - "$target" "$gateway" "$INTEL_TEST_PORT" "$frame_origin" "$frame_ancestors" "$INTEL_TEST_WORKERS" <<'PYUNIT'
+import os
+import re
+import sys
+from pathlib import Path
+
+target, gateway, port, frame_origin, raw_ancestors, workers = sys.argv[1:]
+ancestors = [item.strip() for item in raw_ancestors.split(',') if item.strip()]
+if any(not re.fullmatch(r"https?://(?:\*\.)?[A-Za-z0-9.-]+(?::[0-9]{1,5})?", item) for item in ancestors):
+    raise SystemExit('SUB2API_FRAME_ANCESTORS must be comma-separated HTTP(S) origins')
+frame_ancestors = ','.join(ancestors)
+unit = Path('/etc/systemd/system/sub2api-intel-test-ui.service')
+content = f"""[Unit]
+Description=Sub2API intelligence benchmark page (降智测试)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory={target}
+Environment=SUB2API_INTEL_DIR={target}
+Environment=SUB2API_INTEL_DATA_DIR={target}/data
+Environment=SUB2API_INTEL_PUBLIC_PREFIX=/intel-test
+Environment=SUB2API_AUTH_URL=http://127.0.0.1:6780/api/v1/auth/me
+Environment=SUB2API_INTERNAL_URL=http://127.0.0.1:6780
+Environment=SUB2API_FRAME_ORIGIN={frame_origin}
+Environment=SUB2API_FRAME_ANCESTORS={frame_ancestors}
+Environment=SUB2API_POSTGRES_CONTAINER=sub2api-postgres
+Environment=LISTEN_HOST={gateway}
+Environment=LISTEN_PORT={port}
+Environment=SUB2API_INTEL_WORKERS={workers}
+Restart=always
+RestartSec=3
+UMask=0077
+ExecStart=/usr/bin/python3 {target}/server.py
+
+[Install]
+WantedBy=multi-user.target
+"""
+temp = unit.with_suffix('.service.pending')
+temp.write_text(content, encoding='utf-8')
+os.chmod(temp, 0o644)
+os.replace(temp, unit)
+PYUNIT
+
+  systemctl daemon-reload
+  systemctl enable sub2api-intel-test-ui.service >/dev/null 2>&1 || true
+  systemctl restart sub2api-intel-test-ui.service
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if systemctl is-active --quiet sub2api-intel-test-ui.service && \
+       curl -fsS --max-time 3 "http://$gateway:$INTEL_TEST_PORT/healthz" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
+  systemctl is-active --quiet sub2api-intel-test-ui.service || die "sub2api-intel-test-ui.service failed to start; check: journalctl -u sub2api-intel-test-ui.service -n 50"
+
+  python3 "$target/nginx_patch.py" install "$INTEL_TEST_NGINX_CONF" --host "$gateway" --port "$INTEL_TEST_PORT" --server-name "$server_name"
+  if ! docker exec new-api-proxy nginx -t; then
+    python3 "$target/nginx_patch.py" remove "$INTEL_TEST_NGINX_CONF"
+    docker exec new-api-proxy nginx -t >/dev/null 2>&1 || true
+    die "Nginx rejected the intel test routes; the managed block was removed"
+  fi
+  docker exec new-api-proxy nginx -s reload
+
+  if [ "$skip_tunnel" -eq 0 ] && [ "${SUB2API_INTEL_SKIP_TUNNEL:-0}" != "1" ]; then
+    python3 "$target/tunnel_patch.py" install --domain "$server_name" --service "http://$gateway:$INTEL_TEST_PORT"
+  fi
+
+  intel_test_menu register >/dev/null
+  if ! python3 "$target/refresh_menu.py"; then
+    echo "提示：菜单已写入数据库，Sub2API 设置缓存刷新失败，稍等片刻即可。" >&2
+  fi
+
+  echo "已部署降智测试页: $INTEL_TEST_MENU_URL"
+  echo "侧边栏新增菜单：图标 + 降智测试（紧跟在模型状态下方）"
+  echo "Sub2API 主容器未重启（仅重载了独立 Python 服务、Nginx reload 及 Tunnel 连接配置）。"
+}
+
+intel_test_page_command() {
+  if [ "${1:-}" = "--remove" ]; then
+    [ "$#" -eq 1 ] || die "--remove cannot be combined with other options"
+    require_stack
+    remove_intel_test_ui
+    return
+  fi
+  if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    echo "用法: sub2api intel-test-page [--skip-tunnel] | [--remove]"
+    return
+  fi
+  install_intel_test_ui "$@"
+}
+
 deploy_sub2api() {
   local install_path="${SUB2API_INSTALL_PATH:-/usr/local/bin/sub2api}"
   local asset_target="${SUB2API_MODEL_STATUS_ASSET_INSTALL_DIR:-/usr/local/lib/sub2api/model-status}"
@@ -526,14 +858,30 @@ deploy_sub2api() {
     return 1
   fi
 
+  local intel_asset_target="${SUB2API_INTEL_TEST_ASSET_INSTALL_DIR:-/usr/local/lib/sub2api/intel-test}"
   install -m 755 "${source_path}" "${install_path}"
-  local asset_source="$(cd "$(dirname "$source_path")" && pwd)/sub2api-model-status"
-  [ -d "$asset_source" ] || die "model status assets not found beside script: $asset_source"
-  install -d -m 0755 "$asset_target"
-  install -m 0644 "$asset_source"/server.py "$asset_source"/index.html \
-    "$asset_source"/app.js "$asset_source"/styles.css "$asset_source"/nginx_patch.py "$asset_source"/refresh_menu.py "$asset_target/"
+  local base_dir="$(cd "$(dirname "$source_path")" && pwd)"
+  local asset_source="$base_dir/sub2api-model-status"
+  if [ -d "$asset_source" ]; then
+    install -d -m 0755 "$asset_target"
+    install -m 0644 "$asset_source"/server.py "$asset_source"/index.html \
+      "$asset_source"/app.js "$asset_source"/styles.css "$asset_source"/nginx_patch.py "$asset_source"/refresh_menu.py "$asset_target/"
+  else
+    echo "提示：未在脚本旁找到 sub2api-model-status 目录，跳过模型状态资源覆盖。"
+  fi
+
+  local intel_source="$base_dir/sub2api-intel-test"
+  [ -d "$intel_source" ] || die "intel test assets not found beside script: $intel_source"
+  install -d -m 0755 "$intel_asset_target"
+  local file
+  for file in server.py runner.py index.html app.js styles.css nginx_patch.py tunnel_patch.py refresh_menu.py; do
+    [ -f "$intel_source/$file" ] || die "intel test asset missing: $file"
+    install -m 0644 "$intel_source/$file" "$intel_asset_target/$file"
+  done
   echo "已部署到: ${install_path}"
-  echo "模型状态页面资源: ${asset_target}"
+  echo "模型状态页面资源: ${asset_target}（未覆盖已运行服务目录）"
+  echo "降智测试页面资源: ${intel_asset_target}"
+  echo "启用降智测试页请执行: sub2api intel-test-page"
   echo "可直接使用: sub2api <command>"
 }
 
@@ -576,6 +924,9 @@ case "$cmd" in
     ;;
   model-status-page)
     model_status_page_command "${@:2}"
+    ;;
+  intel-test-page)
+    intel_test_page_command "${@:2}"
     ;;
   deploy|self-install)
     deploy_sub2api

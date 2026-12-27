@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for Sub2API 降智测试 (no production Docker/DB needed)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+PKG = REPO / "sub2api-intel-test"
+sys.path.insert(0, str(PKG))
+
+TMP_ROOT = Path(tempfile.mkdtemp(prefix="intel-test-unittest-"))
+os.environ["SUB2API_INTEL_DIR"] = str(TMP_ROOT)
+os.environ["SUB2API_INTEL_DATA_DIR"] = str(TMP_ROOT / "data")
+os.environ["SUB2API_INTEL_DB"] = str(TMP_ROOT / "data" / "test.db")
+
+import runner  # noqa: E402
+import server  # noqa: E402
+
+
+class MockUpstreamHandler(BaseHTTPRequestHandler):
+    calls: list[dict] = []
+
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        if self.path.endswith("/models"):
+            body = json.dumps({"data": [{"id": "mock-upstream-model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        payload = json.loads(raw.decode("utf-8"))
+        self.__class__.calls.append({"path": self.path, "body": payload, "auth": self.headers.get("Authorization")})
+
+        if self.path.endswith("/v1/responses") and payload.get("model") == "fallback-me":
+            err = json.dumps({"error": {"message": "unsupported endpoint /v1/responses"}}).encode()
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err)))
+            self.end_headers()
+            self.wfile.write(err)
+            return
+
+        if self.path.endswith("/v1/responses"):
+            events = [
+                {"type": "response.output_text.delta", "delta": "宠 物"},
+                {"type": "response.output_text.delta", "delta": " 好了"},
+                {"type": "response.completed", "response": {"usage": {"input_tokens": 30, "output_tokens": 12}}},
+            ]
+            body = "".join(f"data: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+        elif self.path.endswith("/v1/chat/completions"):
+            events = [
+                {"choices": [{"delta": {"content": "Chat"}}]},
+                {"choices": [{"delta": {"content": " ok"}}]},
+            ]
+            body = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+        elif self.path.endswith("/v1/messages"):
+            events = [
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "消息"}},
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "成功"}},
+                {"type": "message_stop"},
+            ]
+            body = "".join(f"data: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events).encode()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class RunnerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = HTTPServer(("127.0.0.1", 0), MockUpstreamHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def _account(self):
+        return {
+            "id": 1, "name": "mock", "platform": "openai", "type": "apikey",
+            "credentials": {"base_url": f"http://127.0.0.1:{self.port}/v1", "api_key": "sk-test-secret",
+                            "model_mapping": {"alias-model": "real-backend-model"}},
+            "extra": {},
+        }
+
+    def test_presets_and_prompts(self):
+        self.assertEqual(runner.PRESETS["ascii_pet"]["prompt"], "禁止联网，禁止调用工具，在对话瞬间直接用字符画绘制出两个大字宠物。")
+        self.assertIn("鹈鹕骑自行车", runner.PRESETS["pelican_svg"]["prompt"])
+        self.assertIn("SVG", runner.PRESETS["pelican_classic"]["prompt"])
+
+    def test_responses_stream_and_mapping(self):
+        MockUpstreamHandler.calls.clear()
+        updates = []
+        result = runner.run_upstream_test(
+            self._account(), "alias-model", "responses", "测试", 1024,
+            threading.Event(), lambda o, r, m: updates.append((o, m)),
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["output"], "宠 物 好了")
+        self.assertEqual(result["upstream_model"], "real-backend-model")
+        self.assertEqual(result["usage"]["output_tokens"], 12)
+        self.assertIsNotNone(result["ttft_ms"])
+        self.assertTrue(result["endpoint_url"].endswith("/v1/responses"))
+        self.assertEqual(MockUpstreamHandler.calls[-1]["body"]["model"], "real-backend-model")
+        self.assertEqual(MockUpstreamHandler.calls[-1]["auth"], "Bearer sk-test-secret")
+        self.assertTrue(updates)
+
+    def test_chat_and_messages_protocols(self):
+        res_chat = runner.run_upstream_test(
+            self._account(), "m", "chat_completions", "p", 512, threading.Event(), lambda *_: None,
+        )
+        self.assertEqual(res_chat["output"], "Chat ok")
+        self.assertEqual(res_chat["resolved_api_type"], "chat_completions")
+
+        res_msg = runner.run_upstream_test(
+            self._account(), "m", "messages", "p", 512, threading.Event(), lambda *_: None,
+        )
+        self.assertEqual(res_msg["output"], "消息成功")
+        self.assertEqual(res_msg["resolved_api_type"], "messages")
+
+    def test_auto_fallback_to_chat_completions(self):
+        MockUpstreamHandler.calls.clear()
+        acc = self._account()
+        result = runner.run_upstream_test(
+            acc, "fallback-me", "auto", "画宠物", 1024, threading.Event(), lambda *_: None,
+        )
+        self.assertEqual(result["resolved_api_type"], "chat_completions")
+        self.assertEqual(result["output"], "Chat ok")
+        paths = [c["path"] for c in MockUpstreamHandler.calls]
+        self.assertEqual(paths, ["/v1/responses", "/v1/chat/completions"])
+
+    def test_cancel_event_stops_immediately(self):
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(runner.TestCancelled):
+            runner.run_upstream_test(self._account(), "m", "auto", "p", 512, ev, lambda *_: None)
+
+    def test_analysis_ascii_and_svg(self):
+        tiny = runner.analyze_result("ascii", "抱歉，我无法直接绘制", "", {"prompt": "宠物"})
+        self.assertEqual(tiny["level"], "bad")
+
+        tool = runner.analyze_result("ascii", "好的\n```\n" + "#" * 30 + "\n" * 20 + "```", "", {"tool_called": True, "prompt": "宠物"})
+        self.assertEqual(tool["level"], "bad")
+
+        good_art = "```\n" + ("\n".join("  ###  ###   ####   ###   ###   " for _ in range(20))) + "\n```"
+        good_ascii = runner.analyze_result("ascii", good_art, "", {"prompt": runner.PRESETS["ascii_pet"]["prompt"]})
+        self.assertEqual(good_ascii["level"], "good")
+
+        bad_svg = runner.analyze_result("svg", "创建一个HTML```html<svg><circle", "", {"prompt": runner.PRESETS["pelican_svg"]["prompt"]})
+        self.assertEqual(bad_svg["level"], "bad")
+
+        svg_code = "<!doctype html><html><head><style>@keyframes spin{to{transform:rotate(360deg)}}</style></head><body>" + \
+            '<svg viewBox="0 0 500 300">' + "<circle cx='100' cy='100' r='40'/>" * 25 + "<path d='M0 0 L10 10'/>" * 12 + \
+            "</svg></body></html>"
+        good_svg = runner.analyze_result("svg", "```html\n" + svg_code + "\n```", "", {"prompt": runner.PRESETS["pelican_svg"]["prompt"]})
+        self.assertEqual(good_svg["level"], "good")
+        self.assertTrue(good_svg["metrics"]["has_animation"])
+        self.assertIn("<svg", runner.preview_document(good_svg["output"] if "output" in good_svg else svg_code, "svg"))
+
+        static_svg = svg_code.replace("<style>@keyframes spin{to{transform:rotate(360deg)}}</style>", "")
+        no_anim = runner.analyze_result("svg", static_svg, "", {"prompt": runner.PRESETS["pelican_svg"]["prompt"]})
+        self.assertEqual(no_anim["level"], "warn")
+
+        omit = runner.analyze_result("svg", "<svg>" + "<circle/>" * 30 + "</svg><!-- 此处省略其余部分类似代码 -->", "", {"prompt": "SVG"})
+        self.assertEqual(omit["level"], "bad")
+
+    def test_resolve_api_order(self):
+        self.assertEqual(runner.resolve_api_order("auto", {"platform": "openai", "extra": {"openai_responses_mode": "force_chat_completions"}}, "x")[0], "chat_completions")
+        self.assertEqual(runner.resolve_api_order("auto", {"platform": "openai", "extra": {"openai_responses_supported": False}}, "x")[0], "chat_completions")
+        self.assertEqual(runner.resolve_api_order("messages", {"platform": "openai", "extra": {}}, "x"), ["messages"])
+
+
+class PatchersTests(unittest.TestCase):
+    def test_nginx_patch_idempotent_and_preserves_model_status(self):
+        conf = TMP_ROOT / "nginx.conf"
+        original = (
+            "# BEGIN sub2api-model-status host route\n"
+            "server {\n"
+            "    listen 3000;\n"
+            "    server_name sub.example.test;\n"
+            "    location = /model-status {\n"
+            "        proxy_pass http://172.19.0.1:8162/;\n"
+            "    }\n"
+            "    location / {\n"
+            "        proxy_pass http://new-api:3000;\n"
+            "    }\n"
+            "}\n"
+            "# END sub2api-model-status host route\n\n"
+            "server {\n"
+            "    listen 3000 default_server;\n"
+            "    server_name _;\n"
+            "    location / {\n"
+            "        proxy_pass http://new-api:3000;\n"
+            "    }\n"
+            "}\n"
+        )
+        conf.write_text(original)
+        subprocess.run([sys.executable, str(PKG / "nginx_patch.py"), "install", str(conf),
+                        "--host", "172.19.0.1", "--port", "8163", "--server-name", "sub.example.test"], check=True)
+        once = conf.read_text()
+        subprocess.run([sys.executable, str(PKG / "nginx_patch.py"), "install", str(conf),
+                        "--host", "172.19.0.1", "--port", "8163", "--server-name", "sub.example.test"], check=True)
+        twice = conf.read_text()
+        self.assertEqual(once, twice, "nginx_patch install must be idempotent")
+        self.assertIn("location ^~ /intel-test/", once)
+        self.assertIn("proxy_pass http://172.19.0.1:8163/", once)
+        # Our routes must land in the sub.example.test block, not inside the model-status block.
+        sub_block_start = once.index("server_name sub.example.test;")
+        default_start = once.index("server_name _;")
+        self.assertLess(once.index("location ^~ /intel-test/"), default_start)
+        self.assertGreater(once.index("location ^~ /intel-test/"), sub_block_start)
+
+        subprocess.run([sys.executable, str(PKG / "nginx_patch.py"), "remove", str(conf),
+                        "--host", "172.19.0.1", "--port", "8163", "--server-name", "sub.example.test"], check=True)
+        self.assertEqual(conf.read_text(), original)
+
+    def test_tunnel_patch_install_remove_and_rollback(self):
+        root = TMP_ROOT / "tunnels" / "7a68f61a-test"
+        root.mkdir(parents=True)
+        rt = root / "runtime.yml"
+        base_data = {
+            "tunnel": "7a68f61a-test",
+            "credentials-file": str(root / "credentials.json"),
+            "ingress": [
+                {"hostname": "sub.example.test", "path": "/model-status(?:/.*)?", "service": "http://172.19.0.1:8162"},
+                {"service": "http://127.0.0.1:6780"},
+            ],
+        }
+        rt.write_text(json.dumps(base_data, indent=2))
+
+        def run(action):
+            subprocess.run([sys.executable, str(PKG / "tunnel_patch.py"), action,
+                            "--tunnels-root", str(root.parent), "--domain", "sub.example.test",
+                            "--service", "http://172.19.0.1:8163", "--no-restart"], check=True)
+
+        run("install")
+        data = json.loads(rt.read_text())
+        self.assertEqual(len(data["ingress"]), 5)
+        self.assertEqual(data["ingress"][-1], {"service": "http://127.0.0.1:6780"}, "catch-all must stay last")
+        self.assertTrue(any(r.get("path") == r"/intel-test(?:/.*)?" for r in data["ingress"]))
+
+        run("install")
+        self.assertEqual(json.loads(rt.read_text()), data, "tunnel install must be idempotent")
+
+        run("remove")
+        self.assertEqual(json.loads(rt.read_text())["ingress"], base_data["ingress"])
+
+    def test_systemd_unit_never_references_main_container_restart(self):
+        script = (REPO / "sub2api.sh").read_text()
+        start = script.index("install_intel_test_ui() {")
+        end = script.index("intel_test_page_command() {", start)
+        block = script[start:end]
+        self.assertNotIn('compose restart', block)
+        self.assertNotIn('docker restart sub2api', block)
+        self.assertNotIn('compose up', block)
+        self.assertIn("sub2api-intel-test-ui.service", block)
+
+
+class ServerStorageAndApiTests(unittest.TestCase):
+    def test_storage_enqueue_run_review_and_restart_persistence(self):
+        server.init_storage()
+        acc = {"id": 99, "name": "离线渠道甲", "platform": "openai", "type": "apikey", "status": "disabled", "schedulable": False}
+
+        def fake_run(account, model, api_type, prompt, max_tokens, cancel_event, on_progress, timeout_seconds=360, idle_timeout_seconds=45):
+            self.assertFalse(account.get("schedulable"), "disabled account should still be passed to runner")
+            on_progress("partial", "", {})
+            return {
+                "ok": True, "requested_model": model, "upstream_model": model, "resolved_api_type": "chat_completions",
+                "http_status": 200, "output": "宠 物 ASCII\n```\n" + ("### ## ### ## ### ## ### ## ###\n" * 24) + "\n```", "reasoning": "",
+                "ttft_ms": 88, "duration_ms": 1234, "usage": {"input_tokens": 5, "output_tokens": 50}, "tool_called": False, "truncated": False,
+            }
+
+        orig_run = server.run_upstream_test
+        orig_fetch = server.fetch_account_raw
+        server.run_upstream_test = fake_run
+        server.fetch_account_raw = lambda _cid: acc
+        try:
+            job = server.enqueue_job(acc, "custom-model-x", "chat_completions", "ascii_pet", runner.PRESETS["ascii_pet"]["prompt"], 2048, True)
+            self.assertEqual(job["status"], "queued")
+            server._run_worker_job(job["id"])
+        finally:
+            server.run_upstream_test = orig_run
+            server.fetch_account_raw = orig_fetch
+
+        loaded = server.get_job(job["id"])
+        self.assertEqual(loaded["status"], "completed")
+        self.assertIn("宠 物", loaded["output"])
+        self.assertEqual(loaded["channel_name"], "离线渠道甲")
+
+        # Simulate process restart: re-init storage; completed history survives.
+        server.init_storage()
+        after = server.get_job(job["id"])
+        self.assertEqual(after["status"], "completed")
+        self.assertEqual(after["verdict"]["level"], "good")
+
+        db_execute = server.db_execute("UPDATE jobs SET manual_rating='good', manual_note='测试通过' WHERE id=?", (job["id"],))
+        self.assertEqual(db_execute, 1)
+        self.assertEqual(server.get_job(job["id"])["manual_note"], "测试通过")
+
+    def test_http_endpoints_auth_and_validation(self):
+        server.init_storage()
+        server.AUTH_CACHE.clear()
+        orig_auth_url = server.AUTH_URL
+
+        class FakeAuthHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                ok = self.headers.get("Authorization") == "Bearer good-token"
+                body = json.dumps({"data": {"role": "admin", "status": "active"} if ok else {"role": "user"}}).encode()
+                self.send_response(200 if ok else 401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        authd = HTTPServer(("127.0.0.1", 0), FakeAuthHandler)
+        threading.Thread(target=authd.serve_forever, daemon=True).start()
+        server.AUTH_URL = f"http://127.0.0.1:{authd.server_address[1]}/me"
+
+        httpd = HTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def req(path, method="GET", body=None, tok="good-token"):
+            headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+            data = json.dumps(body).encode() if body is not None else None
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    raw = resp.read().decode()
+                    try:
+                        parsed = json.loads(raw or "{}")
+                    except ValueError:
+                        parsed = {"_raw": raw}
+                    return resp.status, parsed, dict(resp.headers)
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode()
+                try:
+                    parsed = json.loads(raw or "{}")
+                except ValueError:
+                    parsed = {"_raw": raw}
+                return e.code, parsed, dict(e.headers)
+
+        try:
+            code, _, _ = req("/api/overview", tok="bad-token")
+            self.assertEqual(code, 401)
+            code, _, _ = req("/api/overview", tok=None)
+            self.assertEqual(code, 401)
+
+            # Invalid job input rejected with 400 before touching DB/docker.
+            code, body, _ = req("/api/jobs", "POST", {"channel_ids": [], "model": ""})
+            self.assertEqual(code, 400)
+
+            code, body, _ = req("/intel-test/api/jobs", "POST", {"channel_ids": [1], "model": "m", "api_type": "bogus"})
+            self.assertEqual(code, 400)
+
+            # Static page CSP has frame-ancestors and no token leakage.
+            code, _, hdrs = req("/intel-test", tok=None)
+            # index.html asset exists beside server.py only if SUB2API_INTEL_DIR points to package;
+            # override ROOT to PKG for this check.
+            server.ROOT = PKG
+            code, _, hdrs = req("/intel-test?src_host=https://panel.example.test", tok=None)
+            self.assertEqual(code, 200)
+            csp = hdrs.get("Content-Security-Policy", "")
+            self.assertIn("frame-ancestors", csp)
+            self.assertIn("https://panel.example.test", csp)
+            self.assertIn("script-src 'self'", csp)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            authd.shutdown()
+            authd.server_close()
+            server.AUTH_URL = orig_auth_url
+
+    def test_tunnel_routes_config_only_targets_sidecar(self):
+        script = (REPO / "sub2api.sh").read_text()
+        self.assertIn("sub2api-intel-test-ui.service", script)
+        self.assertIn("intel-test-page", script)
+        self.assertIn("refresh_menu.py", script)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

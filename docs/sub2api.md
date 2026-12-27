@@ -1,6 +1,6 @@
 # sub2api.sh
 
-Sub2API 的 Docker Compose 服务栈管理、日志统计命令和交互式模型状态页部署工具。deploy 需要完整仓库，因为它还会复制相邻的 sub2api-model-status 资源目录。
+Sub2API 的 Docker Compose 服务栈管理、日志统计命令、交互式模型状态页和降智测试页部署工具。deploy 会复制相邻的 sub2api-intel-test 资源目录（存在 sub2api-model-status 时也会一并复制）。
 
 ## 一键部署
 
@@ -24,6 +24,8 @@ Sub2API 的 Docker Compose 服务栈管理、日志统计命令和交互式模�
     sudo sub2api model-status --model gpt-6-luna --account 12
     sudo sub2api model-status-page
     sudo sub2api model-status-page --remove
+    sudo sub2api intel-test-page
+    sudo sub2api intel-test-page --remove
 
 update 会在 PostgreSQL 容器运行时先执行 pg_dump，再拉取并重建 Sub2API 应用容器。model-status 支持 1 至 720 小时，可按模型和账号筛选。
 
@@ -38,3 +40,7 @@ update 会在 PostgreSQL 容器运行时先执行 pg_dump，再拉取并重建 S
 只读服务会用 Sub2API 的 /api/v1/auth/me 校验管理员身份；统计接口仅对管理员开放。服务监听 Docker 网络网关，不映射公网端口。菜单地址默认由 settings.api_base_url 生成，也可通过 SUB2API_PUBLIC_BASE_URL 或 SUB2API_MODEL_STATUS_MENU_URL 覆盖。
 
 部署资源位于 /root/sub2api-manual/model-status，服务名为 sub2api-model-status-ui.service。重复部署保持幂等；--remove 会移除菜单和 Nginx 路由并停止服务，保留资源和备份。
+
+## 降智测试页
+
+`sub2api intel-test-page` 部署独立的「降智测试」菜单和后台异步服务：支持任意渠道（含未启用/不可调度账号）、渠道模型或自定义模型、`自动/Chat Completions/Responses/Message` 接口、字符画宠物与鹈鹕骑车 SVG 动画内置提示词，后台执行测试、保存历史并支持按渠道定时测试。全程不重启 Sub2API 主容器。详见 [sub2api-intel-test.md](sub2api-intel-test.md)。
