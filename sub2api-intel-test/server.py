@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import deque
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit, urlunsplit
@@ -118,6 +119,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_finished ON jobs(finished_at DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_model_finished ON jobs(requested_model, finished_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_channel_finished ON jobs(channel_id, finished_at);
 
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -836,6 +839,130 @@ def fetch_channel_models(channel_id: int, auth_header: str, force: bool = False)
     return value
 
 
+DEG_CACHE: dict[int, tuple[float, dict]] = {}
+DEG_INSUFFICIENT_SAMPLES = 5
+
+
+def _effective_class(row) -> str:
+    """Map a job row to good/warn/bad/failed/neutral for degradation-rate stats.
+
+    Manual rating wins over the heuristic verdict; request failures are tracked
+    separately so a broken channel never inflates the degradation rate.
+    """
+    status = row["status"]
+    if status == "failed":
+        return "failed"
+    if status == "cancelled":
+        return "neutral"
+    manual = (row["manual_rating"] or "").strip()
+    if manual == "good":
+        return "good"
+    if manual == "slight":
+        return "warn"
+    if manual == "severe":
+        return "bad"
+    try:
+        verdict = json.loads(row["verdict_json"] or "{}")
+    except ValueError:
+        verdict = {}
+    level = str(verdict.get("level") or "")
+    if level == "good":
+        return "good"
+    if level == "warn":
+        return "warn"
+    if level == "bad":
+        return "bad"
+    if level == "error":
+        return "failed"
+    return "neutral"
+
+
+def _degraded_rate(good: int, warn: int, bad: int):
+    scored = good + warn + bad
+    if scored <= 0:
+        return None
+    return round(100.0 * bad / scored, 1)
+
+
+def build_degradation_stats(rows, hours: int, now_epoch: int) -> dict:
+    if hours <= 6:
+        bucket_seconds = 300
+    elif hours <= 48:
+        bucket_seconds = 1800
+    elif hours <= 168:
+        bucket_seconds = 7200
+    else:
+        bucket_seconds = 86400
+    bucket_count = min(96, max(8, (hours * 3600 + bucket_seconds - 1) // bucket_seconds))
+    last_bucket = now_epoch // bucket_seconds * bucket_seconds
+    first_bucket = last_bucket - (bucket_count - 1) * bucket_seconds
+
+    models: dict[str, dict] = {}
+    for row in rows:
+        finished = int(row["finished_at"] or row["created_at"] or 0)
+        if finished < first_bucket:
+            continue
+        model_name = row["requested_model"] or "?"
+        model = models.setdefault(model_name, {
+            "model": model_name, "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0,
+            "neutral": 0, "channels": {}, "buckets": {},
+        })
+        cid = row["channel_id"]
+        ckey = str(cid) if cid is not None else "un"
+        chan = model["channels"].setdefault(ckey, {
+            "channel_id": cid, "channel_name": row["channel_name"] or f"#{cid}",
+            "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0, "neutral": 0, "buckets": {},
+        })
+        cls = _effective_class(row)
+        for target in (model, chan):
+            target["total"] += 1
+            if cls == "neutral":
+                target["neutral"] += 1
+            else:
+                target[cls] += 1
+            bucket = finished // bucket_seconds * bucket_seconds
+            if first_bucket <= bucket <= last_bucket:
+                b = target["buckets"].setdefault(bucket, {"t": bucket, "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0})
+                b["total"] += 1
+                if cls != "neutral":
+                    b[cls] += 1
+
+    def finish(target: dict) -> None:
+        target["degraded_rate"] = _degraded_rate(target["good"], target["warn"], target["bad"])
+        target["scored"] = target["good"] + target["warn"] + target["bad"]
+        target["insufficient"] = 0 < target["scored"] < DEG_INSUFFICIENT_SAMPLES
+        series = []
+        for idx in range(bucket_count):
+            t = first_bucket + idx * bucket_seconds
+            b = target["buckets"].get(t)
+            if b:
+                b["rate"] = _degraded_rate(b["good"], b["warn"], b["bad"])
+                series.append(b)
+            else:
+                series.append({"t": t, "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0, "rate": None})
+        target["buckets"] = series
+
+    out_models = []
+    for model in models.values():
+        finish(model)
+        channels = list(model["channels"].values())
+        for chan in channels:
+            finish(chan)
+        channels.sort(key=lambda c: (
+            c["degraded_rate"] is None, -(c["degraded_rate"] or 0), -c["bad"], c["channel_name"].casefold()
+        ))
+        model["channels"] = channels
+        out_models.append(model)
+    out_models.sort(key=lambda m: (m["degraded_rate"] is None, -(m["degraded_rate"] or 0), -m["bad"], m["model"].casefold()))
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "hours": hours,
+        "bucket_seconds": bucket_seconds,
+        "insufficient_samples": DEG_INSUFFICIENT_SAMPLES,
+        "models": out_models,
+    }
+
+
 def make_preview_ticket(job_id: str, ttl: int = 900) -> str:
     exp = int(time.time()) + ttl
     msg = f"{job_id}.{exp}".encode("ascii")
@@ -1059,6 +1186,25 @@ class Handler(BaseHTTPRequestHandler):
                 force = params.get("force", [""])[0] == "1"
                 data = fetch_channel_models(cid, self.headers.get("Authorization", ""), force=force)
                 send_json(self, 200, data)
+            elif path == "/api/stats/degradation":
+                raw_hours = params.get("hours", ["24"])[0]
+                try:
+                    dhours = max(1, min(720, int(raw_hours)))
+                except ValueError:
+                    raise ValueError("hours 需为 1-720 的整数")
+                cached = DEG_CACHE.get(dhours)
+                if params.get("fresh", [""])[0] != "1" and cached and cached[0] > time.monotonic():
+                    send_json(self, 200, cached[1])
+                    return
+                since = int(time.time()) - dhours * 3600
+                rows = db_query(
+                    "SELECT requested_model, channel_id, channel_name, status, verdict_json, manual_rating, finished_at, created_at "
+                    "FROM jobs WHERE COALESCE(finished_at, created_at) >= ? ORDER BY finished_at DESC LIMIT 20000",
+                    (since,),
+                )
+                stats = build_degradation_stats(rows, dhours, int(time.time()))
+                DEG_CACHE[dhours] = (time.monotonic() + 30, stats)
+                send_json(self, 200, stats)
             elif path == "/api/schedules":
                 rows = db_query("SELECT * FROM schedules ORDER BY enabled DESC, next_run_at ASC")
                 items = []

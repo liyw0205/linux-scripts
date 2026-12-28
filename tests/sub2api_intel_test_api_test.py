@@ -644,6 +644,42 @@ class ServerStorageAndApiTests(unittest.TestCase):
         row = conn.execute("SELECT * FROM schedules").fetchone()
         self.assertEqual(server.schedule_channel_ids(row), [21, 22])
 
+    def test_build_degradation_stats_rules(self):
+        now = int(time.time())
+        def row(model, cid, name, status, level, manual, ago_min):
+            return {
+                "requested_model": model, "channel_id": cid, "channel_name": name, "status": status,
+                "verdict_json": json.dumps({"level": level}), "manual_rating": manual,
+                "finished_at": now - ago_min * 60, "created_at": now - ago_min * 60,
+            }
+        rows = [
+            row("m1", 1, "chA", "completed", "good", "", 10),
+            row("m1", 1, "chA", "completed", "bad", "", 20),
+            # manual rating overrides heuristic
+            row("m1", 2, "chB", "completed", "good", "severe", 15),
+            row("m1", 2, "chB", "completed", "bad", "good", 16),
+            # failures excluded from rate, counted separately
+            row("m1", 3, "chC", "failed", "error", "", 30),
+            row("m1", 3, "chC", "cancelled", "", "", 31),
+            row("m2", 1, "chA", "completed", "warn", "", 40),
+        ]
+        stats = server.build_degradation_stats(rows, 6, now)
+        self.assertEqual(stats["bucket_seconds"], 300)
+        m1 = next(m for m in stats["models"] if m["model"] == "m1")
+        self.assertEqual(m1["bad"], 2)
+        self.assertEqual(m1["good"], 2)
+        self.assertEqual(m1["failed"], 1)
+        self.assertEqual(m1["degraded_rate"], 50.0)
+        self.assertTrue(m1["insufficient"])
+        chB = next(c for c in m1["channels"] if c["channel_name"] == "chB")
+        self.assertEqual(chB["bad"], 1)  # manual severe overrode heuristic good
+        self.assertEqual(chB["good"], 1)  # manual good overrode heuristic bad
+        self.assertEqual(len(m1["buckets"]), 72)
+        m2 = next(m for m in stats["models"] if m["model"] == "m2")
+        self.assertEqual(m2["degraded_rate"], 0.0)
+        # worst degraded first
+        self.assertEqual(stats["models"][0]["model"], "m1")
+
     def test_tunnel_routes_config_only_targets_sidecar(self):
         script = (REPO / "sub2api.sh").read_text()
         self.assertIn("sub2api-intel-test-ui.service", script)

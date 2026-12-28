@@ -13,14 +13,16 @@
     history.replaceState(null, "", window.location.pathname + (cleanQuery ? "?" + cleanQuery : ""));
   }
 
-  var state = { models: [], loading: false, selectedModel: null, hours: 24, mappingItems: Object.create(null), rankSort: 'all', rankExpanded: Object.create(null) };
-  try { var savedRank = localStorage.getItem('ms_rank_sort'); if (savedRank === 'all' || savedRank === 'ttft' || savedRank === 'speed') state.rankSort = savedRank; } catch (_e) {}
+  var state = { models: [], loading: false, selectedModel: null, hours: 24, mappingItems: Object.create(null), rankSort: 'all', rankExpanded: Object.create(null), deg: null, degFailed: false, degOnly: false };
+  try { var savedDeg = localStorage.getItem('ms_rank_sort'); if (savedDeg === 'deg') state.rankSort = 'deg'; } catch (_e) {}
+  try { var savedRank = localStorage.getItem('ms_rank_sort'); if (['all','ttft','speed','deg'].indexOf(savedRank) !== -1) state.rankSort = savedRank; } catch (_e) {}
   var el = {
     updated: document.getElementById("ms-updated"),
     search: document.getElementById("ms-search"),
     window: document.getElementById("ms-window"),
     channel: document.getElementById("ms-channel"),
     refresh: document.getElementById("ms-refresh"),
+    degOnly: document.getElementById("ms-deg-only"),
     error: document.getElementById("ms-error"),
     grid: document.getElementById("ms-grid"),
     empty: document.getElementById("ms-empty"),
@@ -161,6 +163,20 @@
     var ranks = computeRanks(model.channels);
     var arr = ranks.list.slice();
     var mode = state.rankSort;
+    var degM = degModelEntry(model.model_name);
+    arr.forEach(function (e) {
+      var d = degChannelEntry(degM, e.c.channel_id);
+      e.degRate = d && d.scored ? d.degraded_rate : null;
+      e.degScored = d ? d.scored : 0;
+      e.degFailed = d ? d.failed : 0;
+    });
+    if (mode === 'deg') {
+      arr.sort(function (a, b) {
+        var va = a.degRate == null ? 1e9 : a.degRate, vb = b.degRate == null ? 1e9 : b.degRate;
+        return va - vb || b.degScored - a.degScored;
+      });
+      return { sorted: arr, byKey: ranks.byKey };
+    }
     arr.sort(function (a, b) {
       if (mode === "ttft") {
         var ta = a.ttft > 0 ? a.ttft : 1e12, tb = b.ttft > 0 ? b.ttft : 1e12;
@@ -203,17 +219,96 @@
         '<span class="ms-cb-rank">' + rankBadgeHtml(entry) + "</span>" +
         '<span class="ms-cb-name"><i class="ms-dot ' + escapeHtml(statusDot) + '" title="' + escapeHtml(dotTitle) + '"></i><span>' + escapeHtml(c.channel_name) + "</span></span>" +
         '<span class="ms-cb-ttft" title="近期平均首字延迟 ' + escapeHtml(fmtTtftShort(entry.ttft)) + '">' + fmtTtftShort(entry.ttft) + "</span>" +
-        '<span class="ms-cb-speed" title="近期平均输出速度 ' + escapeHtml(fmtSpeedShort(entry.speed)) + ' t/s">' + fmtSpeedShort(entry.speed) + "</span></div>";
+        '<span class="ms-cb-speed" title="近期平均输出速度 ' + escapeHtml(fmtSpeedShort(entry.speed)) + ' t/s">' + fmtSpeedShort(entry.speed) + "</span>" +
+        '<span class="ms-cb-deg ' + (entry.degRate == null ? 'none' : entry.degRate >= 50 ? 'bad' : entry.degRate > 0 ? 'warn' : 'ok') + '" title="降智率（来自降智测试）">' + (entry.degRate == null ? '-' : entry.degRate + '%') + "</span></div>";
     }).join("");
     return '<div class="ms-ch-board">' +
       '<div class="ms-ch-board-head"><div class="ms-ch-board-left"><span class="ms-ch-board-label">渠道排行</span>' +
-      '<div class="ms-rank-tabs">' + sortBtn("all", "综合", "按首字延迟与输出速度综合排名") + sortBtn("ttft", "TTFT", "按近期平均首字延迟排序（越低越快）") + sortBtn("speed", "t/s", "按近期平均输出速度排序（越高越快）") + "</div></div>" +
+      '<div class="ms-rank-tabs">' + sortBtn("all", "综合", "按首字延迟与输出速度综合排名") + sortBtn("ttft", "TTFT", "按近期平均首字延迟排序（越低越快）") + sortBtn("speed", "t/s", "按近期平均输出速度排序（越高越快）") + sortBtn("deg", "降智", "按降智测试的降智率排序（越低越靠谱）") + "</div></div>" +
       (channels.length > 3
         ? '<button type="button" class="ms-board-toggle" data-rank-toggle="' + safeModel + '">' + (expanded ? "收起" : "全部 " + channels.length) + "</button>"
         : '<button type="button" class="ms-board-toggle" data-details="' + safeModel + '">详情</button>') +
       "</div>" +
-      '<div class="ms-cb-cols"><span>综</span><span>渠道</span><span title="近期平均首字延迟">TTFT</span><span title="近期平均输出速度">t/s</span></div>' +
+      '<div class="ms-cb-cols"><span>综</span><span>渠道</span><span title="近期平均首字延迟">TTFT</span><span title="近期平均输出速度">t/s</span><span title="降智率（来自降智测试）">降智</span></div>' +
       rowsHtml + "</div>";
+  }
+
+  // ---- degradation stats merged from the intel-test sidecar (same origin) ----
+  function loadDegradation() {
+    if (!token) { state.deg = null; return Promise.resolve(); }
+    var hours = state.hours;
+    var candidates = ["/intel-test/api/stats/degradation?hours=", "/sub2api-intel-test/api/stats/degradation?hours="];
+    function attempt(i) {
+      if (i >= candidates.length) throw new Error("unavailable");
+      return fetch(candidates[i] + hours, {
+        headers: { Accept: "application/json", Authorization: "Bearer " + token },
+        credentials: "omit", cache: "no-store"
+      }).then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      }).catch(function (err) {
+        if (err && /HTTP 40[134]/.test(String(err.message))) throw err;
+        return attempt(i + 1);
+      });
+    }
+    return attempt(0).then(function (data) {
+      state.deg = data && Array.isArray(data.models) ? data : null;
+      state.degFailed = !state.deg;
+    }).catch(function () {
+      state.deg = null;
+      state.degFailed = true;
+    });
+  }
+
+  function degModelEntry(modelName) {
+    if (!state.deg) return null;
+    var hit = state.deg.models.find(function (m) { return m.model === modelName; });
+    return hit || null;
+  }
+
+  function degChannelEntry(modelEntry, channelId) {
+    if (!modelEntry) return null;
+    var key = channelId == null ? "un" : String(channelId);
+    return (modelEntry.channels || []).find(function (c) {
+      return String(c.channel_id == null ? "un" : c.channel_id) === key;
+    }) || null;
+  }
+
+  function degBadgeHtml(entry) {
+    if (!entry || !entry.scored) return "";
+    var rate = entry.degraded_rate;
+    var cls = rate == null ? "unknown" : rate >= 50 ? "bad" : rate > 0 ? "warn" : "ok";
+    var label = rate == null ? "降智 -" : rate >= 100 ? "全部降智" : rate > 0 ? "降智 " + rate + "%" : "正常 100%";
+    var tip = "近 " + state.deg.hours + " 小时降智测试：降智 " + entry.bad + " / 疑似 " + entry.warn + " / 正常 " + entry.good +
+      "，样本 " + entry.scored + (entry.failed ? "，另有 " + entry.failed + " 次请求失败（不计入降智率）" : "") +
+      (entry.insufficient ? "；样本较少，仅供参考" : "");
+    return '<span class="ms-deg-badge is-' + cls + '" title="' + escapeHtml(tip) + '">' + label + "</span>";
+  }
+
+  function degTrendHtml(entry) {
+    if (!entry || !entry.scored) return "";
+    var buckets = entry.buckets || [];
+    var minutes = Math.max(1, Math.round((state.deg.bucket_seconds || 1800) / 60));
+    var bars = buckets.map(function (b) {
+      var cls, tip;
+      if (!b.total) { cls = "empty"; tip = "无样本"; }
+      else {
+        var rate = b.rate == null ? 0 : b.rate;
+        cls = rate >= 50 ? "r4" : rate > 0 ? "r2" : "ok";
+        tip = "降智率 " + rate.toFixed(1) + "% · " + b.total + " 次";
+        if (b.failed) tip += " · 失败 " + b.failed;
+      }
+      return '<span class="ms-deg-bar ' + cls + '" title="' + escapeHtml(formatTime(b.t) + " · " + tip) + '"></span>';
+    }).join("");
+    var rate = entry.degraded_rate;
+    return '<div class="ms-deg-block">' +
+      '<div class="ms-deg-head"><span class="ms-deg-title">降智率趋势 · 每' + minutes + "分钟</span>" +
+      '<span class="ms-deg-rate ' + (rate >= 50 ? "bad" : rate > 0 ? "warn" : "ok") + '">' + (rate == null ? "-" : rate.toFixed(1) + "%") + "</span>" +
+      '<span class="ms-deg-sub">正常 ' + (entry.good + entry.warn > 0 ? Math.round(entry.good * 100 / (entry.good + entry.warn + entry.bad)) : 100) + "%</span>" +
+      '<span class="ms-deg-sub">样本 ' + entry.scored + (entry.insufficient ? "（偏少）" : "") + "</span></div>" +
+      '<div class="ms-deg-bars">' + bars + "</div>" +
+      '<div class="ms-deg-legend"><span>降智率 <i class="ms-deg-key r4"></i><i class="ms-deg-key r2"></i><i class="ms-deg-key ok"></i></span><span>无样本 <i class="ms-deg-key empty"></i></span></div>' +
+      "</div>";
   }
 
   function statusInfo(key) {
@@ -300,6 +395,7 @@
       '<div class="ms-card-head"><div><h2 class="ms-card-title">' + escapeHtml(model.display_name || model.model_name) + '</h2>' +
       '<div class="ms-card-subtitle">' + subtitle + '</div></div>' +
       '<div class="ms-card-actions"><span class="ms-status ' + info.className + '">' + info.label + '</span>' +
+      degBadgeHtml(degModelEntry(model.model_name)) +
       mappingButton(shown.mappings, JSON.stringify([model.model_name, selected ? selected.channel_id : "model"]),
         selected ? (model.display_name || model.model_name) + " · " + selected.channel_name : (model.display_name || model.model_name)) +
       '<button class="ms-icon-button" type="button" data-details="' + escapeHtml(model.model_name) + '" title="查看渠道详情" aria-label="查看 ' + escapeHtml(model.model_name) + ' 的渠道详情">' +
@@ -313,6 +409,7 @@
       tokenMetrics(shown) +
       timeline(shown.slot_data) +
       latencyMetrics(shown) +
+      degTrendHtml(degModelEntry(model.model_name)) +
       '<div class="ms-card-foot"><span>最近请求：' + escapeHtml(formatTime(shown.last_request_at)) + '</span>' +
       '<span>窗口：' + state.hours + ' 小时</span></div>' +
       '<div class="ms-recent-agent"><span>最近 User-Agent</span><span title="' + escapeHtml(shown.recent_user_agent || "暂无记录") + '">' +
@@ -347,7 +444,8 @@
       var matchesChannel = !channel || (model.channels || []).some(function (item) {
         return String(item.channel_id == null ? "unattributed" : item.channel_id) === channel;
       });
-      return matchesName && matchesChannel;
+      var matchesDeg = !state.degOnly || !!degModelEntry(model.model_name);
+      return matchesName && matchesChannel && matchesDeg;
     });
   }
 
@@ -397,7 +495,7 @@
     el.empty.textContent = state.models.length ? "没有符合筛选条件的模型" : "当前统计窗口内没有模型请求记录";
   }
 
-  function accountCard(channel, model, entry) {
+  function accountCard(channel, model, entry, degEntry) {
     var info = statusInfo(channel.current_status);
     var modelName = model.model_name;
     var mappingKey = JSON.stringify([modelName, channel.channel_id]);
@@ -408,7 +506,7 @@
       '<h3 class="ms-card-title">' + escapeHtml(channel.channel_name) + '</h3>' +
       '<div class="ms-card-subtitle">' + escapeHtml(channel.platform || "-") +
       (channel.channel_id == null ? "" : " · 渠道 ID #" + escapeHtml(channel.channel_id)) + '</div></div>' +
-      '<div class="ms-card-actions">' + rankHtml + '<span class="ms-status ' + info.className + '">' + info.label + '</span>' +
+      '<div class="ms-card-actions">' + rankHtml + degBadgeHtml(degEntry) + '<span class="ms-status ' + info.className + '">' + info.label + '</span>' +
       mappingButton(channel.mappings, mappingKey, (model.display_name || modelName) + ' · ' + channel.channel_name) +
       '</div></div>' +
       '<div class="ms-card-subtitle">账号状态：' + escapeHtml(channel.account_status || "未知") + '</div>' +
@@ -420,6 +518,7 @@
       tokenMetrics(channel) +
       timeline(channel.slot_data) +
       latencyMetrics(channel) +
+      degTrendHtml(degEntry) +
       '<div class="ms-card-foot"><span>最近请求：' + escapeHtml(formatTime(channel.last_request_at)) + '</span><span>' + state.hours + ' 小时</span></div>' +
       '<div class="ms-recent-agent"><span>最近 User-Agent</span><span title="' + escapeHtml(channel.recent_user_agent || "暂无记录") + '">' +
       escapeHtml(channel.recent_user_agent || "暂无记录") + '</span></div></article>';
@@ -435,8 +534,9 @@
       (state.rankSort === "ttft" ? "首字延迟" : state.rankSort === "speed" ? "输出速度" : "综合") + "排序 · " +
       number(model.total_requests) + " 次请求 · 成功率 " + percent(model.success_rate) +
       " · " + formatTokens(model.total_tokens) + " Token";
+    var degM = degModelEntry(model.model_name);
     el.dialogBody.innerHTML = pack.sorted.length
-      ? pack.sorted.map(function (entry) { return accountCard(entry.c, model, entry); }).join("")
+      ? pack.sorted.map(function (entry) { return accountCard(entry.c, model, entry, degChannelEntry(degM, entry.c.channel_id)); }).join("")
       : '<div class="ms-empty">暂无渠道明细</div>';
     el.dialog.showModal();
   }
@@ -469,6 +569,7 @@
     }).then(function (models) {
       state.models = Array.isArray(models) ? models : [];
       fillChannels();
+      return loadDegradation().then(function () { render(); });
       el.updated.textContent = "最近 " + state.hours + " 小时 · 更新于 " + new Intl.DateTimeFormat(undefined, {
         dateStyle: "short", timeStyle: "medium"
       }).format(new Date());
@@ -489,6 +590,14 @@
   el.channel.addEventListener("change", render);
   el.window.addEventListener("change", loadData);
   el.refresh.addEventListener("click", loadData);
+  if (el.degOnly) {
+    el.degOnly.addEventListener("click", function () {
+      state.degOnly = !state.degOnly;
+      el.degOnly.setAttribute("aria-pressed", state.degOnly ? "true" : "false");
+      el.degOnly.classList.toggle("active", state.degOnly);
+      render();
+    });
+  }
   function handleMappingClick(event) {
     var button = event.target.closest("button[data-mapping-key]");
     if (button) openMappings(button.dataset.mappingKey);
@@ -530,5 +639,8 @@
   window.setInterval(function () {
     if (!document.hidden) loadData();
   }, 300000);
+  window.setInterval(function () {
+    if (!document.hidden) loadDegradation().then(render);
+  }, 120000);
   loadData();
 })();

@@ -117,6 +117,7 @@
     "it-api-grid", "it-ua-select", "it-ua-custom-input", "it-ua-preview", "it-preset-select", "it-preset-hint", "it-prompt-input", "it-max-tokens",
     "it-submit-btn", "it-reset-form-btn", "it-running-count", "it-running-list", "it-cancel-all-btn",
     "it-schedule-enabled-count", "it-schedule-list", "it-new-schedule-btn", "it-history-count", "it-history-body",
+    "it-deg-window", "it-deg-alert", "it-deg-list", "it-deg-refresh-btn",
     "it-hist-channel-filter", "it-hist-verdict-filter", "it-hist-source-filter", "it-hist-search",
     "it-export-btn", "it-clear-history-btn",
     "it-detail-dialog", "it-detail-title", "it-detail-badges", "it-detail-body",
@@ -815,6 +816,70 @@
       }
       showBanner(msg);
     });
+  }
+
+  function loadDegradation() {
+    return api("/stats/degradation?hours=24").then(function (data) {
+      state.degStats = data;
+      renderDegradation();
+    }).catch(function () {
+      if (!state.degStats) {
+        el["it-deg-list"].innerHTML = '<div class="it-empty">暂无降智统计数据<small>先跑几次降智测试或配置定时计划，这里就会出现各渠道的降智率</small></div>';
+      }
+    });
+  }
+
+  function degSparkline(buckets) {
+    var bars = (buckets || []).slice(-24).map(function (b) {
+      var cls = !b.total ? "empty" : (b.rate == null ? "ok" : b.rate >= 50 ? "r4" : b.rate > 0 ? "r2" : "ok");
+      var tip = fmtTime(b.t) + (b.total ? " · 降智 " + (b.rate == null ? "-" : b.rate) + "% · " + b.total + " 次" : " · 无样本");
+      return '<i class="ms-like ' + cls + '" title="' + esc(tip) + '"></i>';
+    }).join("");
+    return '<span class="it-deg-spark">' + bars + "</span>";
+  }
+
+  function renderDegradation() {
+    var data = state.degStats;
+    if (!data || !data.models || !data.models.length) {
+      if (!data) return;
+      el["it-deg-list"].innerHTML = '<div class="it-empty">近 24 小时还没有降智测试样本<small>点上方「开始降智测试」跑一题，或在定时计划里勾选渠道自动巡检</small></div>';
+      return;
+    }
+    el["it-deg-window"].textContent = "近 " + data.hours + " 小时 · 更新于 " + fmtTime(Date.now() / 1000).split(" ")[1];
+    var rows = [];
+    var alerts = [];
+    data.models.forEach(function (m) {
+      (m.channels || []).forEach(function (c) {
+        if (!c.scored && !c.failed) return;
+        rows.push({ model: m.model, c: c });
+        if (c.scored >= 3 && c.degraded_rate != null && c.degraded_rate >= 50) alerts.push(c.channel_name + " · " + m.model + "（" + c.degraded_rate + "%）");
+      });
+    });
+    rows.sort(function (x, y) {
+      var rx = x.c.degraded_rate == null ? -1 : x.c.degraded_rate, ry = y.c.degraded_rate == null ? -1 : y.c.degraded_rate;
+      return ry - rx || y.c.scored - x.c.scored;
+    });
+    var alertBox = el["it-deg-alert"];
+    if (alerts.length) {
+      alertBox.hidden = false;
+      alertBox.textContent = "⚠ 降智率 ≥50% 的渠道：" + alerts.slice(0, 4).join("；") + (alerts.length > 4 ? " 等 " + alerts.length + " 个" : "");
+    } else {
+      alertBox.hidden = true;
+    }
+    if (!rows.length) {
+      el["it-deg-list"].innerHTML = '<div class="it-empty">近 24 小时还没有降智测试样本<small>跑一题或配置定时计划后即可看到排行</small></div>';
+      return;
+    }
+    el["it-deg-list"].innerHTML = rows.slice(0, 14).map(function (r) {
+      var c = r.c;
+      var cls = c.degraded_rate == null ? "none" : c.degraded_rate >= 50 ? "bad" : c.degraded_rate > 0 ? "warn" : "ok";
+      var rate = c.degraded_rate == null ? "-" : c.degraded_rate + "%";
+      return '<button type="button" class="it-deg-row" data-deg-channel="' + (c.channel_id == null ? "" : c.channel_id) + '" title="点击按该渠道筛选下方测试历史">' +
+        '<span class="it-deg-rate ' + cls + '">' + rate + "</span>" +
+        '<span class="it-deg-name"><strong>' + esc(c.channel_name) + "</strong><span>" + esc(r.model) + "</span></span>" +
+        degSparkline(c.buckets) +
+        '<span class="it-deg-counts">样本 ' + c.scored + (c.insufficient ? "·少" : "") + (c.failed ? " · 失败 " + c.failed : "") + "</span></button>";
+    }).join("");
   }
 
   // ---------------- Detail dialog ----------------
@@ -1619,6 +1684,21 @@
     }
   });
 
+  el["it-deg-refresh-btn"].addEventListener("click", function () { loadDegradation(); });
+  el["it-deg-list"].addEventListener("click", function (e) {
+    var row = e.target.closest("[data-deg-channel]");
+    if (!row) return;
+    var cid = row.getAttribute("data-deg-channel");
+    if (cid) {
+      state.histChannel = cid;
+      var sel = el["it-hist-channel-filter"];
+      if (!Array.prototype.some.call(sel.options, function (o) { return o.value === cid; })) renderHistoryChannelOptions();
+      sel.value = cid;
+      renderHistoryIfChanged(true);
+    }
+    el["it-history-body"].scrollIntoView({ block: "nearest" });
+  });
+
   el["it-cancel-all-btn"].addEventListener("click", function () {
     var ids = (state.running || []).map(function (j) { return j.id; });
     Promise.all(ids.map(function (id) { return api("/jobs/" + id + "/cancel", { method: "POST", body: {} }).catch(function () {}); }))
@@ -1784,7 +1864,8 @@
     pollDetailLive();
   }, 2000);
 
-  window.addEventListener("online", function () { refreshOverview(true); });
+  window.addEventListener("online", function () { refreshOverview(true); loadDegradation(); });
+  setInterval(function () { if (!document.hidden) loadDegradation(); }, 60000);
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden) refreshOverview(false);
   });
@@ -1801,4 +1882,5 @@
   renderSchedules(true);
   updateUaPreview();
   refreshOverview(true);
+  loadDegradation();
 })();
