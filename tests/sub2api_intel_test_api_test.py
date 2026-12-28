@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import sqlite3
 import subprocess
@@ -573,10 +574,24 @@ class ServerStorageAndApiTests(unittest.TestCase):
             raw_html_req = urllib.request.Request(base + "/intel-test", headers={})
             with urllib.request.urlopen(raw_html_req, timeout=5) as r:
                 raw_html = r.read().decode()
+                html_hdrs = dict(r.headers)
             self.assertIn('<base href="/intel-test/">', raw_html)
-            self.assertRegex(raw_html, r'href="/intel-test/styles\.css\?v=[0-9a-f]{10}"')
-            self.assertRegex(raw_html, r'src="/intel-test/app\.js\?v=[0-9a-f]{10}"')
-            self.assertLess(raw_html.index("<base "), raw_html.index("styles.css"), "<base> must precede URL-bearing link/script tags")
+            # Self-contained page: CSS and JS must be inlined so a failed subrequest cannot
+            # produce an unstyled page or a forever-loading skeleton on flaky networks.
+            self.assertIn("<style>", raw_html)
+            self.assertIn("function apiFetchOnce", raw_html)
+            self.assertNotIn("styles.css?v=", raw_html)
+            self.assertNotIn('src="app.js"', raw_html)
+            self.assertLess(raw_html.index("<base "), raw_html.index("<style>"), "<base> must precede URL-bearing tags")
+            nonce_match = re.search(r"<script nonce=\"([A-Za-z0-9_-]+)\">", raw_html)
+            self.assertTrue(nonce_match, "inline script must carry a CSP nonce")
+            self.assertIn("'nonce-" + nonce_match.group(1) + "'", html_hdrs.get("Content-Security-Policy", ""))
+            self.assertIn('href="./" id="it-reload-link"', raw_html)
+            # gzip supported for the large inline document
+            gz_req = urllib.request.Request(base + "/intel-test", headers={"Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(gz_req, timeout=5) as r:
+                self.assertEqual(r.headers.get("Content-Encoding"), "gzip")
+                self.assertLess(len(r.read()), len(raw_html.encode()) // 2)
 
             # Preview URL in job API responses must be relative (resolved against document.baseURI).
             srv_src = (PKG / "server.py").read_text()

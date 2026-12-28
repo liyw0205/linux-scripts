@@ -168,15 +168,8 @@
     el["it-error-banner"].hidden = false;
   }
 
-  function api(path, options) {
-    var opts = options || {};
-    var headers = { Accept: "application/json" };
-    if (token) headers.Authorization = "Bearer " + token;
-    if (opts.body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      if (typeof opts.body !== "string") opts = Object.assign({}, opts, { body: JSON.stringify(opts.body) });
-    }
-    return fetch(currentUrl("api" + path), {
+  function apiFetchOnce(url, opts, headers) {
+    return fetch(url, {
       method: opts.method || "GET",
       headers: headers,
       body: opts.body,
@@ -187,13 +180,38 @@
         var data = {};
         try { data = raw ? JSON.parse(raw) : {}; } catch (_e) { data = { message: raw.slice(0, 200) }; }
         if (!res.ok) {
-          var msg = data.message || ("HTTP " + res.status);
-          if (res.status === 401) msg = "管理员登录态无效或已过期：请刷新 Sub2API 后台页面，再从左侧菜单重新进入「降智测试」。";
-          throw new Error(msg);
+          var err = new Error(data.message || ("HTTP " + res.status));
+          err.httpStatus = res.status;
+          if (res.status === 401) err.message = "管理员登录态无效或已过期：请刷新 Sub2API 后台页面，再从左侧菜单重新进入「降智测试」。";
+          throw err;
         }
         return data;
       });
     });
+  }
+
+  function api(path, options) {
+    var opts = options || {};
+    var headers = { Accept: "application/json" };
+    if (token) headers.Authorization = "Bearer " + token;
+    if (opts.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      if (typeof opts.body !== "string") opts = Object.assign({}, opts, { body: JSON.stringify(opts.body) });
+    }
+    var url = currentUrl("api" + path);
+    var isGet = !opts.method || opts.method === "GET";
+    // Weak-network resilience: GETs auto-retry with short backoff; writes are never replayed.
+    var attempts = isGet ? 3 : 1;
+    function attempt(n) {
+      return apiFetchOnce(url, opts, headers).catch(function (err) {
+        var retriable = n < attempts && !opts.signal && (
+          err.name === "TypeError" || (err.httpStatus || 0) >= 500 || /Failed to fetch|NetworkError|Load failed|fetch failed/i.test(err.message || "")
+        );
+        if (!retriable) throw err;
+        return new Promise(function (resolve) { setTimeout(resolve, 600 * n); }).then(function () { return attempt(n + 1); });
+      });
+    }
+    return attempt(1);
   }
 
   function presetInfo(id) {
@@ -787,9 +805,15 @@
       renderHistoryChannelOptions();
       renderHistoryIfChanged(force);
       el["it-updated"].textContent = "同步于 " + fmtTime(Date.now() / 1000).split(" ")[1];
+      if (state.netFails) { state.netFails = 0; }
       showBanner("");
     }).catch(function (err) {
-      showBanner(err.message || String(err));
+      state.netFails = (state.netFails || 0) + 1;
+      var msg = err.message || String(err);
+      if (/Failed to fetch|NetworkError|Load failed|fetch failed|timeout/i.test(msg)) {
+        msg = "网络连接不稳定，页面会自动重试同步数据；也可以点右上角「重新加载」。" + (msg.indexOf("http") === 0 ? " (" + msg + ")" : "");
+      }
+      showBanner(msg);
     });
   }
 
@@ -1759,6 +1783,11 @@
     refreshOverview(false);
     pollDetailLive();
   }, 2000);
+
+  window.addEventListener("online", function () { refreshOverview(true); });
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refreshOverview(false);
+  });
 
   el["it-preset-select"].value = state.promptPreset;
   el["it-prompt-input"].value = presetInfo(state.promptPreset).prompt;

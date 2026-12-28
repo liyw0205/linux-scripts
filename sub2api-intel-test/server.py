@@ -18,6 +18,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -908,8 +909,11 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, value: dict) -> None
         handler.send_header("Connection", "close")
     if compressed:
         handler.send_header("Content-Encoding", "gzip")
-    handler.end_headers()
-    handler.wfile.write(payload)
+    try:
+        handler.end_headers()
+        handler.wfile.write(payload)
+    except OSError:
+        handler.close_connection = True
 
 
 _ASSET_VER: dict[str, tuple[float, str]] = {}
@@ -1017,8 +1021,11 @@ class Handler(BaseHTTPRequestHandler):
                 "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
                 "img-src data: blob:; font-src data:; connect-src 'none'; frame-ancestors " + ancestors,
             )
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:
+                self.close_connection = True
             return
 
         if not path.startswith("/api"):
@@ -1141,16 +1148,33 @@ class Handler(BaseHTTPRequestHandler):
         if asset not in ("index.html", "app.js", "styles.css"):
             send_json(self, 404, {"message": "not found"})
             return
+        nonce = ""
         try:
             payload = (ROOT / asset).read_bytes()
             if asset == "index.html":
                 base_href = self._public_base_href(raw_request_path or path)
-                base_dir = base_href.rstrip("/")
                 html_text = payload.decode("utf-8")
-                # Explicit same-origin paths for <link>/<script> so they never depend on <base> position,
-                # and place <base> right after charset meta (before any URL-bearing elements).
-                html_text = html_text.replace('href="styles.css"', f'href="{base_dir}/styles.css?v=' + asset_version("styles.css") + '"', 1)
-                html_text = html_text.replace('src="app.js"', f'src="{base_dir}/app.js?v=' + asset_version("app.js") + '"', 1)
+                # Self-contained page: inline CSS and JS so a flaky network cannot produce
+                # an unstyled page or a forever-blank skeleton from a failed subrequest.
+                nonce = secrets.token_urlsafe(16)
+                inlined = False
+                try:
+                    css = (ROOT / "styles.css").read_text(encoding="utf-8")
+                    js = (ROOT / "app.js").read_text(encoding="utf-8")
+                    js = js.replace("</script", "<\\/script").replace("<!--", "<\\!--")
+                    html_css = html_text.replace('<link rel="stylesheet" href="styles.css">', "<style>\n" + css + "\n</style>", 1)
+                    html_js = html_css.replace('<script src="app.js" defer></script>', "", 1)
+                    html_js = html_js.replace("</body>", '<script nonce="' + nonce + '">\n' + js + "\n</script>\n</body>", 1)
+                    if html_js != html_text and "<style>" in html_js and ('nonce="' + nonce) in html_js:
+                        html_text = html_js
+                        inlined = True
+                except OSError:
+                    inlined = False
+                if not inlined:
+                    # Fallback: versioned same-origin external assets (older behavior).
+                    base_dir = base_href.rstrip("/")
+                    html_text = html_text.replace('href="styles.css"', f'href="{base_dir}/styles.css?v=' + asset_version("styles.css") + '"', 1)
+                    html_text = html_text.replace('src="app.js"', f'src="{base_dir}/app.js?v=' + asset_version("app.js") + '"', 1)
                 base_tag = f'<base href="{base_href}">'
                 if "<base " in html_text:
                     html_text = re.sub(r'<base\s+href="[^"]*">', base_tag, html_text, count=1)
@@ -1163,21 +1187,35 @@ class Handler(BaseHTTPRequestHandler):
             send_json(self, 500, {"message": "页面资源不可用"})
             return
         ctype = mimetypes.guess_type(asset)[0] or "application/octet-stream"
-        self.send_response(200)
-        self.send_header("Content-Type", f"{ctype}; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
-        self.send_header(
+        compressed = "gzip" in self.headers.get("Accept-Encoding", "").lower() and len(payload) >= 1024
+        headers = [
+            ("Content-Type", f"{ctype}; charset=utf-8"),
+            ("Cache-Control", "no-store" if asset == "index.html" else "public, max-age=300"),
+            ("Referrer-Policy", "no-referrer"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Cross-Origin-Resource-Policy", "cross-origin"),
+            ("Vary", "Accept-Encoding"),
+        ]
+        script_src = "script-src 'self'" + (f" 'nonce-{nonce}'" if nonce else "")
+        headers.append((
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+            "default-src 'self'; " + script_src + "; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
             "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-src 'self' about:; frame-ancestors "
             + frame_ancestors(query),
-        )
-        self.end_headers()
-        self.wfile.write(payload)
+        ))
+        if compressed:
+            payload = gzip.compress(payload, compresslevel=5)
+            headers.append(("Content-Encoding", "gzip"))
+        try:
+            self.send_response(200)
+            for k, v in headers:
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except OSError:
+            # Client (browser/Cloudflare) vanished mid-transfer on a flaky network: normal, not a bug.
+            self.close_connection = True
 
     def do_POST(self) -> None:
         parsed = urlsplit(self.path)
@@ -1446,8 +1484,17 @@ def main() -> None:
     for idx in range(WORKERS):
         threading.Thread(target=worker_loop, name=f"intel-worker-{idx}", daemon=True).start()
     threading.Thread(target=scheduler_loop, name="intel-scheduler", daemon=True).start()
-    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
-    server.daemon_threads = True
+    class QuietServer(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError, OSError)) and \
+               isinstance(exc, (ConnectionError, TimeoutError, BrokenPipeError)):
+                return
+            super().handle_error(request, client_address)
+
+    server = QuietServer((LISTEN_HOST, LISTEN_PORT), Handler)
     print(f"sub2api-intel-test listening on {LISTEN_HOST}:{LISTEN_PORT}, workers={WORKERS}", flush=True)
     server.serve_forever()
 
