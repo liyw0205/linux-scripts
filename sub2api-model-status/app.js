@@ -294,8 +294,8 @@
       if (!b.total) { cls = "empty"; tip = "无样本"; }
       else {
         var rate = b.rate == null ? 0 : b.rate;
-        cls = rate >= 50 ? "r4" : rate > 0 ? "r2" : "ok";
-        tip = "降智率 " + rate.toFixed(1) + "% · " + b.total + " 次";
+        cls = (b.bad > 0 || rate >= 50) ? "r4" : (b.warn > 0 ? "r2" : "ok");
+        tip = "降智率 " + rate.toFixed(1) + "% · 正常 " + (b.good || 0) + " / 疑似 " + (b.warn || 0) + " / 降智 " + (b.bad || 0) + " · 共 " + b.total + " 次";
         if (b.failed) tip += " · 失败 " + b.failed;
       }
       return '<span class="ms-deg-bar ' + cls + '" title="' + escapeHtml(formatTime(b.t) + " · " + tip) + '"></span>';
