@@ -680,6 +680,45 @@ class ServerStorageAndApiTests(unittest.TestCase):
         # worst degraded first
         self.assertEqual(stats["models"][0]["model"], "m1")
 
+    def test_new_html3d_presets_and_analysis(self):
+        self.assertIn("rain_alley", runner.PRESETS)
+        self.assertIn("mech_observatory", runner.PRESETS)
+        self.assertEqual(runner.PRESETS["rain_alley"]["kind"], "html3d")
+        self.assertGreater(len(runner.PRESETS["rain_alley"]["prompt"]), 500)
+        self.assertIn("WebGL", runner.PRESETS["mech_observatory"]["prompt"])
+        good = runner.analyze_result("html3d", "```html\n<!doctype html><html><body><canvas id=c></canvas>"
+                                     "<script>const r=new WebGLRenderer();function t(){requestAnimationFrame(t)}t();</script>"
+                                     + ("x" * 1500) + "</body></html>```", "", {"prompt": "p"})
+        self.assertEqual(good["level"], "good")
+        bad = runner.analyze_result("html3d", "抱歉，我无法完成。", "", {"prompt": "p"})
+        self.assertEqual(bad["level"], "bad")
+        trunc = runner.analyze_result("html3d", "<html><body><canvas></canvas><script>THREE" + ("y" * 300), "", {"prompt": "p"})
+        self.assertIn(trunc["level"], ("warn", "bad"))
+        static = runner.analyze_result("html3d", "<html><body><canvas></canvas><script>const gl=canvas.getContext('webgl');"
+                                    + ("z" * 1500) + "</body></html>", "", {"prompt": "p"})
+        self.assertEqual(static["level"], "warn")
+
+    def test_prune_history_removes_old_jobs(self):
+        import time as _t
+        server.init_storage()
+        old_ts = int(_t.time()) - (server.KEEP_DAYS + 1) * 86400
+        fresh_ts = int(_t.time())
+        conn = sqlite3.connect(str(server.DB_PATH))
+        for jid, ts in (("old-job-1", old_ts), ("fresh-job-1", fresh_ts)):
+            conn.execute(
+                "INSERT INTO jobs (id, channel_id, channel_name, platform, account_status, schedulable, "
+                "requested_model, api_type, prompt_preset, prompt_kind, prompt, max_tokens, status, created_at, finished_at) "
+                "VALUES (?,7,'c','openai','active',1,'m','auto','candy','candy','p',256,'completed',?,?)",
+                (jid, ts, ts),
+            )
+        conn.commit()
+        conn.close()
+        server.prune_history()
+        ids = {r["id"] for r in server.db_query("SELECT id FROM jobs WHERE id IN ('old-job-1','fresh-job-1')")}
+        self.assertNotIn("old-job-1", ids)
+        self.assertIn("fresh-job-1", ids)
+        server.db_execute("DELETE FROM jobs WHERE id='fresh-job-1'")
+
     def test_tunnel_routes_config_only_targets_sidecar(self):
         script = (REPO / "sub2api.sh").read_text()
         self.assertIn("sub2api-intel-test-ui.service", script)

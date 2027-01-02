@@ -57,6 +57,7 @@ DB_USER = os.environ.get("SUB2API_DB_USER", "sub2api")
 DB_NAME = os.environ.get("SUB2API_DB_NAME", "sub2api")
 WORKERS = max(1, min(16, int(os.environ.get("SUB2API_INTEL_WORKERS", "4"))))
 KEEP_COMPLETED = max(100, int(os.environ.get("SUB2API_INTEL_KEEP", "3000")))
+KEEP_DAYS = max(1, int(os.environ.get("SUB2API_INTEL_KEEP_DAYS", "3")))
 
 PATH_PREFIXES = (
     "/api/enhancements/sub2api-intel-test",
@@ -571,6 +572,12 @@ def worker_loop() -> None:
 
 
 def prune_history() -> None:
+    cutoff = int(time.time()) - KEEP_DAYS * 86400
+    db_execute(
+        "DELETE FROM jobs WHERE status IN ('completed','failed','cancelled') "
+        "AND COALESCE(finished_at, created_at) < ?",
+        (cutoff,),
+    )
     db_execute(
         "DELETE FROM jobs WHERE status IN ('completed','failed','cancelled') AND id NOT IN "
         "(SELECT id FROM jobs WHERE status IN ('completed','failed','cancelled') "
@@ -611,6 +618,7 @@ def schedule_channel_ids(sched) -> list[int]:
 
 
 def scheduler_loop() -> None:
+    ticks = 0
     while True:
         try:
             now = time.time()
@@ -647,6 +655,12 @@ def scheduler_loop() -> None:
                 db_execute("UPDATE schedules SET last_job_id=? WHERE id=?", (last_job_id, int(sched["id"])))
         except Exception as exc:  # noqa: BLE001
             print(f"scheduler error: {type(exc).__name__}: {exc}", flush=True)
+        ticks += 1
+        if ticks % 360 == 0:
+            try:
+                prune_history()
+            except Exception:
+                pass
         time.sleep(10)
 
 

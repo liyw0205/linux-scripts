@@ -63,6 +63,20 @@ PRESETS: dict[str, dict[str, str]] = {
         "prompt": '不允许调用工具和联网。\n在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）\n苹果味 桃子味 西瓜味\n圆形 7 9 8\n五角星形 7 6 4\n最终只回复数字结果。',
         "hint": "社区经典降智题：正确答案 21（常见错答 29/34）。默认限定只回复数字方便自动判分，想看推导可删掉最后一句。",
     },
+    "rain_alley": {
+        "label": "3D创作：雨后的日本路地（Three.js 写实GI）",
+        "short_label": "雨后路地3D",
+        "kind": "html3d",
+        "prompt": "Three.js を使用し、HDR対応のグローバルイルミネーション（間接光・バウンスライト）を用いて、ブラウザ上でリアルタイムに動作する可能な限りフォトリアリスティックで印象的な3Dシーンを完全なコードで実装してください。【舞台・モチーフ】舞台は雨上がりの日本の住宅街の細い路地（生活道路）にしてください。両側には瓦屋根やモルタル壁・板張りの古い2階建て日本家屋が密集して並び、ブロック塀や木製の塀、門柱と番地プレート、玄関先の植木鉢や植え込み、エアコンの室外機、雨樋、側溝（U字溝）など、日常の生活感が漂うディテールを徹底的に作り込んでください。頭上にはコンクリートの電柱と複雑に交差する電線・引き込み線を張り巡らせ、家々の間からは大きな庭木（松や広葉樹）が路地へ張り出すように配置してください。緩やかにカーブする路地の奥には、ヘッドライトを点灯させた車が1台見える構成にしてください。空間は均一にせず、アスファルトのひび割れや摩耗、外壁の雨だれ・汚れ、塀の苔や風化といったリアルな使用感を表現してください。特に、雨上がりの濡れたアスファルト路面と随所にできた水たまりによる強い鏡面反射と、乾きかけた舗装面・モルタル・木材などのマットな質感とのラフネス差によるコントラストを強調し、実写的な説得力を持たせてください。【ライティングと大気表現】時間帯は雨上がりの夕暮れ時（ゴールデンアワーからブルーアワーへ移り変わるマジックアワー）としてください。空には夕日に照らされてオレンジ・ピンク・紫から深い青へとグラデーションする立体的な積雲（入道雲）を配置し、大きな庭木や電線・屋根のシルエットを際立たせてください。冷たく澄んだ夕暮れの空の環境光（アンビエント・スカイライト）と、路地沿いのレトロな街灯、民家の窓や玄関から漏れる暖色の室内光、奥の車のヘッドライトといった人工照明との鮮やかな色温度コントラストを作り出してください。それらの空の色と街灯・窓の明かりが、濡れた路面と水たまりに長く伸びて映り込む美しいリフレクションとバウンスライトを表現してください。【カメラと体験設計】リアルな一人称視点の歩行体験としてプレイできるようにしてください。ボディカメラを装着して雨上がりの路地を歩き回っているような感覚を目指し、適切なアイレベル（目線の高さ）、歩行時の微細な揺れ（ヘッドボブ）、広角レンズ特有のパース感、露出の自動調整（Auto Exposure）、わずかなレンズ歪みやフィルムグレインなど、生々しく（グリッティで）実写映像に近いカメラワークとポストプロセスを実装してください。【開発ワークフローと品質基準】- 必要な参考画像を積極的に取得し、視覚理解ツールを活用してください。- コードを書くだけで終わらせず、実際にブラウザ上でシーンを起動・歩行し、複数の視点からスクリーンショットを撮影して視覚的に評価してください。スケール感の破綻、ライティングの白飛び・黒つぶれ、オブジェクトの浮き、CG特有の不自然さを検知し、リファレンスに近づくまで反復的に改善（ルックデブ）を行ってください。- サブエージェントは好きなだけ活用し、「レンダリング基盤・HDR/GI・空と雲のシェーダー」「住宅街の建築シェル・路面と側溝」「電柱・電線・街灯・室外機・植木鉢・車両などの細部プロップ」「濡れたアスファルトや風化した壁のオリジナルテクスチャ・ラフネスマップ生成」などを適切に分業・並列化して、圧倒的な情報密度を実現してください",
+        "hint": "重能力创作题：考察复杂 3D 场景的完整实现（GI/湿地反射/第一人称漫游/后处理）。用沙箱预览打开后 WASD 可行走评估，代码截断或场景空壳即为降智信号。",
+    },
+    "mech_observatory": {
+        "label": "3D创作：机械天文台（单文件离线 WebGL）",
+        "short_label": "机械天文台",
+        "kind": "html3d",
+        "prompt": "Build this interactive 3D experience as a single self-contained index.html that works offline. Keep the HTML, CSS, JavaScript, procedural geometry, textures, and shaders inline, with no external dependencies or downloaded assets. Use browser-native WebGL with a graceful fallback if unavailable. Support desktop and mobile, keyboard-accessible controls, pause/resume, and reduced motion. Keep animation smooth and rendering performance bounded.Construct an original cinematic impossible observatory inspired by historical fantastical prison etchings and precise astronomical instruments, without copying any source image. Build a cavernous architectural volume from marble, aged brass, carved stone, and deep shadow, populated with recursive staircases, elevated bridges, suspended orreries, giant interlocking gears, archways, and portal-like apertures. Make the world mechanically reconfigure in a continuous staged sequence: stairs fold and rotate, bridges extend, concentric armillary rings turn, counterweights descend, and architectural segments align into a fleeting impossible loop before separating again. Use convincing procedural bevel or edge treatment, ambient occlusion approximations, dust motes, warm practical light against cool moonlight, and a strong deliberate camera composition. Include orbit/zoom, a metamorphosis progress slider, mechanism speed, pause/resume, and click-to-follow portal or camera transitions. The geometry should communicate elegant impossible spatial relationships rather than becoming a random pile of boxes and cylinders.3. 云上城堡Build one self-contained, real-time Three.js PBR web experience titled: CASTLE ABOVE CLOUDSSubtitle lockup: A DREAM IN THE SKY  REBUILTHero line, large, two weights: Above the clouds, / there lives a castle.Small supporting line under it: Drift slowly around eaves and towers, timber walkways and floating cottages. Moonlight skims the stone walls, and warm lamps come on in rooms where people live.Top-right badge: REAL-TIME PBR SCENEBottom-right telemetry: Coordinates 32.7 N  118.4 E / Moonlight  Breeze  Cloud layer 1,200 mVertical side credit: STYLIZED WEB THREE.JSBottom-left: zoom in / zoom out / reset / orbit icons.This is not a still. It is a screen-recordable product shot of a live scene. Mouse orbit, scroll zoom, slow auto-orbit when idle. Hold 60fps. Pixel ratio capped at 2.WORLDNight sky, deep blue-black, not pure black. Large pale moon, soft clouds at several depths, a few small stars. Cloud layer sits around the islands, not below the whole world. Faint breeze moves clouds and tiny pennants.A cluster of floating rock islands. Undersides are dark, chunky, slightly mossy rock with hanging roots and a few dangling lanterns. Tops are lived-on ground: grass patches, stone paths, wooden decks.HERO ISLANDOne large central castle-town, white plaster walls, warm stone base, red conical tower roofs, small yellow flags on the peaks.Readable architecture, not a blob:- main keep with a tall red spire- attached round tower with slit windows- lower wing with a green roof and open balcony- wooden external stairs and a wraparound deck- string lights along railings- dozens of individual warm windows, some brighter, some dim, a few flickering- a small market stall / awning on the lower terrace- chimney, gutters, shutters, flower boxes if cheapScale is toy-like but materials are serious. Close orbit must not fall apart.SATELLITE ISLANDSAt least six smaller floating islets at different heights and distances:- one with a red-roof cottage and a chimney- one with a white house and a warm porch lamp- one almost empty rock with a single lantern- one with a tiny tower and a flag- two mid-size hamlets linked visually to the castle by implied paths, not a rigid gridEach has its own rock underside. They bob very slightly, out of phase. No identical clones.LIGHTING AND MATERIALSReal-time PBR, stylized, not Unreal photoreal and not flat toon.- Moon as key, cool, soft shadows- Window and lantern emissive as practicals, warm 22002700K, bloom only on lights- Stone slightly rough, plaster matte, roof tiles with a soft specular, wood with grain- Rock undersides darker and rougher than the town- A little atmospheric fog so far islands desaturate- No harsh studio three-point. The moon path and window glow are the picture.CAMERAStart three-quarter above the castle, moon behind the towers.Then a slow orbit: drop to deck level so string lights and windows read, slide past a satellite cottage, rise again to a high aerial of the whole cluster, return.User can interrupt with drag and scroll at any time. Ease, no jitter.UIEditorial, dark glass, low chrome. Do not cover the castle. Left copy stays readable over sky. Right telemetry stays small. Cursor is a normal pointer; hovering a building can brighten its windows a touch, nothing else.DO NOT- Make one island with a castle texture- Use a skybox city- Add characters, combat, inventory, or a loading fantasy novel- Go full Ghibli flat color or full photogrammetry- Fake the float with a static renderTaste: a rebuilt dream you can orbit. Someone should be able to screen-record any second and it still looks like the product shot.4. 鹈鹕骑自行车使用 Three.js 创建一个精致、可交互的 3D 网页场景：一只鹈鹕正在骑自行车。鹈鹕、自行车、环境、动画、灯光、摄像机和交互均通过程序实现。鹈鹕需要真实地骑自行车，并具有协调的腿部、脚踏、车轮和身体运动。不要使用 SVG、2D Canvas、外部 3D 模型或预渲染动画。最终输出一个可以直接在现代浏览器中运行的完整 HTML 文件。",
+        "hint": "单文件离线 3D 体验题：无外部依赖、程序化几何与着色器、可访问性与性能约束都是考点；预览卡死、依赖外部资源或结构缺失即为降智信号。",
+    },
     "custom": {
         "label": "自定义提示词",
         "short_label": "自定义",
@@ -1265,6 +1279,52 @@ def analyze_result(kind: str, text: str, reasoning: str, meta: dict[str, Any]) -
             "level": "warn",
             "label": "未识别到数字答案",
             "summary": "未从回复中解析出答案数字，请人工核对（标准答案 21）",
+            "flags": flags,
+            "metrics": metrics,
+        }
+
+    if kind == "html3d":
+        code = extract_code_block(text, "svg")
+        low = code.lower()
+        has_canvas = "<canvas" in low
+        has_three = "three" in low or "webgl" in low or "webgpu" in low
+        has_loop = "requestanimationframe" in low or "setanimationloop" in low or "setinterval(" in low
+        closed_html = "</html>" in low or bool(code.strip().endswith(("```", ";", "}")))
+        code_len = len(code)
+        metrics.update({
+            "has_canvas": has_canvas, "has_three": has_three, "has_loop": has_loop,
+            "closed_html": closed_html, "code_len": code_len,
+        })
+        if metrics["tool_called"]:
+            flags.append("调用了工具（本页测试应直接产出代码）")
+        if not (has_canvas or has_three):
+            return {
+                "level": "bad",
+                "label": "未产出 3D 代码",
+                "summary": "回复中没有可运行的 canvas/WebGL/Three 场景代码",
+                "flags": flags,
+                "metrics": metrics,
+            }
+        if not closed_html or code_len < 1200:
+            return {
+                "level": "bad" if code_len < 600 else "warn",
+                "label": "代码疑似截断/过简",
+                "summary": f"3D 代码长度 {code_len} 字符" + ("，且结构未闭合" if not closed_html else "，明显偏短"),
+                "flags": flags,
+                "metrics": metrics,
+            }
+        if not has_loop:
+            return {
+                "level": "warn",
+                "label": "有场景但缺动画循环",
+                "summary": "检测到 canvas/3D 代码但未发现渲染循环，可能只是静态画面",
+                "flags": flags,
+                "metrics": metrics,
+            }
+        return {
+            "level": "good",
+            "label": "3D 代码完整（看预览）",
+            "summary": f"闭合的 3D 场景代码约 {code_len} 字符，含渲染循环；请打开沙箱预览评估画面质量",
             "flags": flags,
             "metrics": metrics,
         }
