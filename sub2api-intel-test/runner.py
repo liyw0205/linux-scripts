@@ -647,7 +647,7 @@ def run_upstream_test(
     max_tokens: int,
     cancel_event: threading.Event,
     on_progress: Callable[[str, str, dict[str, Any]], None],
-    timeout_seconds: int = 300,
+    timeout_seconds: int = 600,
     idle_timeout_seconds: int = 45,
     ua_preset: str = "auto",
     ua_custom: str = "",

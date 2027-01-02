@@ -1113,7 +1113,7 @@
         ? '<button type="button" class="it-btn it-btn-xs" data-save-ascii-png="1" title="将像素字符画保存为 PNG 图片">保存 PNG</button>' : "") +
       (j.status !== "running" && j.status !== "queued"
         ? '<button type="button" class="it-btn it-btn-xs" data-copy-output="1">复制全文</button>' : "") +
-      (j.prompt_kind === "svg" && j.status !== "running" && state.detailTab === "preview"
+      ((j.prompt_kind === "svg" || j.prompt_kind === "html3d") && j.status !== "running" && state.detailTab === "preview"
         ? '<button type="button" class="it-btn it-btn-xs" data-open-preview-win="1">新窗口打开</button>' : "") +
       "</div>" +
       '<div class="it-viewer-pane" id="it-viewer-pane">' + paneHtml + "</div></div>" +

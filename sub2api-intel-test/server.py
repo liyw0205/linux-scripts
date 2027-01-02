@@ -504,7 +504,7 @@ def _run_worker_job(job_id: str) -> None:
             max_tokens=int(row["max_tokens"]),
             cancel_event=cancel_event,
             on_progress=on_progress,
-            timeout_seconds=int(os.environ.get("SUB2API_INTEL_TIMEOUT", "360")),
+            timeout_seconds=int(os.environ.get("SUB2API_INTEL_TIMEOUT", "600")),
             idle_timeout_seconds=45,
             ua_preset=row["ua_preset"] or "auto",
             ua_custom=row["ua_custom"] or "",
