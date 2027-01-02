@@ -164,6 +164,14 @@
               <span class="it-muted it-xs" id="it-deg-window">近 24 小时 · 来自降智测试</span>
             </div>
             <div class="it-inline-actions">
+              <select class="it-select it-select-sm" id="it-deg-hours" aria-label="降智统计时间窗口">
+                <option value="1">近 1 小时</option>
+                <option value="6">近 6 小时</option>
+                <option value="24" selected>近 24 小时</option>
+                <option value="168">近 7 天</option>
+                <option value="720">近 30 天</option>
+              </select>
+              <button type="button" class="it-btn it-btn-xs it-btn-ghost" id="it-deg-png-btn" title="将降智率趋势导出为 PNG 图片">趋势 PNG</button>
               <button type="button" class="it-btn it-btn-xs it-btn-ghost" id="it-deg-refresh-btn">刷新</button>
               <a class="it-btn it-btn-xs it-btn-ghost" href="../model-status" title="在模型状态页查看每个模型的降智率趋势">在模型状态查看 →</a>
             </div>
@@ -378,6 +386,7 @@
     </div>
   </dialog>
 
+  <canvas id="it-trend-canvas" style="display:none"></canvas>
   <datalist id="it-empty-datalist"></datalist>
 </body>
 </html>

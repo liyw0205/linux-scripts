@@ -118,7 +118,9 @@
     asciiMode: null,
     reviewRating: "",
     detailScrollBottom: true,
-    schedulePresetCustomTouched: false
+    schedulePresetCustomTouched: false,
+    degStats: null,
+    degHours: 24
   };
 
   var el = {};
@@ -129,7 +131,7 @@
     "it-api-grid", "it-ua-select", "it-ua-custom-input", "it-ua-preview", "it-preset-select", "it-preset-hint", "it-prompt-input", "it-max-tokens",
     "it-submit-btn", "it-reset-form-btn", "it-running-count", "it-running-list", "it-cancel-all-btn",
     "it-schedule-enabled-count", "it-schedule-list", "it-new-schedule-btn", "it-history-count", "it-history-body",
-    "it-deg-window", "it-deg-alert", "it-deg-list", "it-deg-refresh-btn",
+    "it-deg-window", "it-deg-alert", "it-deg-list", "it-deg-refresh-btn", "it-deg-hours", "it-deg-png-btn", "it-trend-canvas",
     "it-hist-channel-filter", "it-hist-verdict-filter", "it-hist-source-filter", "it-hist-search",
     "it-export-btn", "it-clear-history-btn",
     "it-detail-dialog", "it-detail-title", "it-detail-badges", "it-detail-body",
@@ -836,8 +838,53 @@
     });
   }
 
+  function exportTrendPng() {
+    var data = state.degStats;
+    if (!data || !data.models || !data.models.length) { showToast("暂无趋势数据可导出", true); return; }
+    var rows = [];
+    data.models.forEach(function (m) {
+      (m.channels || []).forEach(function (c) { if (c.scored || c.failed) rows.push({ m: m.model, c: c }); });
+    });
+    rows.sort(function (x, y) { return (y.c.degraded_rate || -1) - (x.c.degraded_rate || -1); });
+    rows = rows.slice(0, 8);
+    if (!rows.length) { showToast("暂无趋势数据可导出", true); return; }
+    var cv = el["it-trend-canvas"];
+    var W = 960, rowH = 46, H = 56 + rows.length * rowH;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = W * dpr; cv.height = H * dpr;
+    var ctx = cv.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#0f172a"; ctx.font = "600 18px sans-serif";
+    ctx.fillText("降智率趋势 · 近 " + data.hours + " 小时 · " + fmtTime(Date.now() / 1000), 20, 30);
+    rows.forEach(function (r, i) {
+      var y = 56 + i * rowH;
+      var c = r.c;
+      ctx.fillStyle = "#0f172a"; ctx.font = "600 13px sans-serif";
+      var label = (c.channel_name + " · " + r.m).slice(0, 44);
+      ctx.fillText(label, 20, y + 12);
+      var rate = c.degraded_rate == null ? "-" : c.degraded_rate + "%";
+      ctx.fillStyle = c.bad > 0 ? "#b91c1c" : c.warn > 0 ? "#b45309" : "#047857";
+      ctx.fillText(rate, 20, y + 30);
+      var buckets = (c.buckets || []).slice(-60);
+      var x0 = 240, barW = Math.max(1, (W - 260) / Math.max(1, buckets.length));
+      buckets.forEach(function (b, j) {
+        var col = bucketColor(b);
+        ctx.fillStyle = col === "empty" ? "#e5e7eb" : col === "ok" ? "#22c55e" : col === "r2" ? "#f59e0b" : "#b91c1c";
+        var hgt = b.total ? Math.max(3, Math.round((b.rate == null ? 0 : b.rate) / 100 * 22) + 4) : 3;
+        ctx.fillRect(x0 + j * barW, y + 34 - hgt, Math.max(1, barW - 1), hgt);
+      });
+    });
+    var link = document.createElement("a");
+    link.href = cv.toDataURL("image/png");
+    link.download = "sub2api-degradation-trend-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + ".png";
+    document.body.appendChild(link); link.click();
+    setTimeout(function () { if (link.parentNode) document.body.removeChild(link); }, 300);
+    showToast("已导出趋势 PNG");
+  }
+
   function loadDegradation() {
-    return api("/stats/degradation?hours=24").then(function (data) {
+    return api("/stats/degradation?hours=" + state.degHours).then(function (data) {
       state.degStats = data;
       renderDegradation();
     }).catch(function () {
@@ -847,13 +894,41 @@
     });
   }
 
+  function bucketColor(b) {
+    if (!b.total) return "empty";
+    if (b.bad > 0 || (b.rate != null && b.rate >= 50)) return "r4";
+    if (b.warn > 0) return "r2";
+    return "ok";
+  }
+
   function degSparkline(buckets) {
     var bars = (buckets || []).slice(-24).map(function (b) {
-      var cls = !b.total ? "empty" : (b.rate == null ? "ok" : b.rate >= 50 ? "r4" : b.rate > 0 ? "r2" : "ok");
-      var tip = fmtTime(b.t) + (b.total ? " · 降智 " + (b.rate == null ? "-" : b.rate) + "% · " + b.total + " 次" : " · 无样本");
+      var cls = bucketColor(b);
+      var tip = fmtTime(b.t) + (b.total
+        ? " · 降智 " + (b.rate == null ? "-" : b.rate) + "% · 正常 " + (b.good || 0) + " / 疑似 " + (b.warn || 0) + " / 降智 " + (b.bad || 0) + " · 共 " + b.total + " 次"
+        : " · 无样本");
       return '<i class="ms-like ' + cls + '" title="' + esc(tip) + '"></i>';
     }).join("");
     return '<span class="it-deg-spark">' + bars + "</span>";
+  }
+
+  // Consecutive high-degradation detection (8): last N scored buckets all >=50% with samples.
+  function consecutiveHigh(buckets, threshold, need) {
+    var tail = (buckets || []).filter(function (b) { return b.total > 0 && b.scored !== 0; });
+    var streak = 0;
+    for (var i = tail.length - 1; i >= 0; i--) {
+      var rate = tail[i].rate;
+      if (rate != null && rate >= threshold) streak++;
+      else break;
+    }
+    return streak >= need;
+  }
+
+  function categorySummary(target) {
+    var parts = (target.by_kind || []).map(function (k) {
+      return k.label + " " + (k.degraded_rate == null ? "-" : k.degraded_rate + "%") + "（" + k.scored + "）";
+    });
+    return parts.join(" · ");
   }
 
   function renderDegradation() {
@@ -863,14 +938,19 @@
       el["it-deg-list"].innerHTML = '<div class="it-empty">近 24 小时还没有降智测试样本<small>点上方「开始降智测试」跑一题，或在定时计划里勾选渠道自动巡检</small></div>';
       return;
     }
-    el["it-deg-window"].textContent = "近 " + data.hours + " 小时 · 更新于 " + fmtTime(Date.now() / 1000).split(" ")[1];
+    el["it-deg-window"].textContent = "近 " + data.hours + " 小时 · 判定题优先 · 更新于 " + fmtTime(Date.now() / 1000).split(" ")[1];
     var rows = [];
     var alerts = [];
     data.models.forEach(function (m) {
       (m.channels || []).forEach(function (c) {
         if (!c.scored && !c.failed) return;
         rows.push({ model: m.model, c: c });
-        if (c.scored >= 3 && c.degraded_rate != null && c.degraded_rate >= 50) alerts.push(c.channel_name + " · " + m.model + "（" + c.degraded_rate + "%）");
+        var highStreak = consecutiveHigh(c.buckets, 50, 3);
+        if (highStreak) {
+          alerts.push(c.channel_name + " · " + m.model + "（连续 " + highStreak + " 个周期降智率 ≥50%，当前 " + c.degraded_rate + "%）");
+        } else if (c.scored >= 3 && c.degraded_rate != null && c.degraded_rate >= 50) {
+          alerts.push(c.channel_name + " · " + m.model + "（" + c.degraded_rate + "%）");
+        }
       });
     });
     rows.sort(function (x, y) {
@@ -890,11 +970,12 @@
     }
     el["it-deg-list"].innerHTML = rows.slice(0, 14).map(function (r) {
       var c = r.c;
-      var cls = c.degraded_rate == null ? "none" : c.degraded_rate >= 50 ? "bad" : c.degraded_rate > 0 ? "warn" : "ok";
+      var cls = c.degraded_rate == null ? "none" : c.bad > 0 ? "bad" : c.warn > 0 ? "warn" : "ok";
       var rate = c.degraded_rate == null ? "-" : c.degraded_rate + "%";
-      return '<button type="button" class="it-deg-row" data-deg-channel="' + (c.channel_id == null ? "" : c.channel_id) + '" title="点击按该渠道筛选下方测试历史">' +
+      var kinds = categorySummary(c);
+      return '<button type="button" class="it-deg-row" data-deg-channel="' + (c.channel_id == null ? "" : c.channel_id) + '" title="点击按该渠道筛选下方测试历史 · ' + esc(kinds) + '">' +
         '<span class="it-deg-rate ' + cls + '">' + rate + "</span>" +
-        '<span class="it-deg-name"><strong>' + esc(c.channel_name) + "</strong><span>" + esc(r.model) + "</span></span>" +
+        '<span class="it-deg-name"><strong>' + esc(c.channel_name) + "</strong><span>" + esc(r.model) + (kinds ? " · " + esc(kinds) : "") + "</span></span>" +
         degSparkline(c.buckets) +
         '<span class="it-deg-counts">样本 ' + c.scored + (c.insufficient ? "·少" : "") + (c.failed ? " · 失败 " + c.failed : "") + "</span></button>";
     }).join("");
@@ -1703,6 +1784,11 @@
   });
 
   el["it-deg-refresh-btn"].addEventListener("click", function () { loadDegradation(); });
+  el["it-deg-hours"].addEventListener("change", function (e) {
+    state.degHours = parseInt(e.target.value, 10) || 24;
+    loadDegradation();
+  });
+  el["it-deg-png-btn"].addEventListener("click", exportTrendPng);
   el["it-deg-list"].addEventListener("click", function (e) {
     var row = e.target.closest("[data-deg-channel]");
     if (!row) return;
@@ -1832,12 +1918,15 @@
   el["it-export-btn"].addEventListener("click", function () {
     var items = filteredHistory();
     if (!items.length) { showToast("当前筛选下没有可导出的记录", true); return; }
-    var rows = [["时间", "渠道ID", "渠道名", "模型", "上游模型", "接口", "提示词模板", "来源", "初判", "人工评级", "耗时ms", "首字ms", "备注"]];
+    var rows = [["时间", "渠道ID", "渠道名", "模型", "上游模型", "接口", "提示词模板", "来源", "初判", "结论", "人工评级", "耗时ms", "首字ms", "备注"]];
     items.forEach(function (j) {
+      var v = j.verdict || {};
+      var conclusion = j.manual_rating ? (MANUAL_LABELS[j.manual_rating] || j.manual_rating) :
+        (j.status === "failed" ? "请求失败（不计降智）" : (v.level === "bad" ? "疑似降智" : v.level === "warn" ? "部分可疑" : v.level === "good" ? "正常" : "未定"));
       rows.push([
         fmtTime(j.finished_at || j.created_at), j.channel_id, j.channel_name, j.requested_model, j.upstream_model || j.requested_model,
         j.resolved_api_type || j.api_type, promptLabel(j), j.source === "schedule" ? "定时" : "手动",
-        (j.verdict || {}).label || "", MANUAL_LABELS[j.manual_rating] || "", j.duration_ms || 0, j.ttft_ms || 0, j.manual_note || ""
+        v.label || "", conclusion, MANUAL_LABELS[j.manual_rating] || "", j.duration_ms || 0, j.ttft_ms || 0, j.manual_note || ""
       ]);
     });
     var csv = "\ufeff" + rows.map(function (r) {

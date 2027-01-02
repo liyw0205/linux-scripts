@@ -56,7 +56,8 @@ POSTGRES_CONTAINER = os.environ.get("SUB2API_POSTGRES_CONTAINER", "sub2api-postg
 DB_USER = os.environ.get("SUB2API_DB_USER", "sub2api")
 DB_NAME = os.environ.get("SUB2API_DB_NAME", "sub2api")
 WORKERS = max(1, min(16, int(os.environ.get("SUB2API_INTEL_WORKERS", "4"))))
-KEEP_COMPLETED = max(100, int(os.environ.get("SUB2API_INTEL_KEEP", "3000")))
+KEEP_COMPLETED = max(100, int(os.environ.get("SUB2API_INTEL_KEEP", "5000")))
+KEEP_PER_MODEL = max(20, int(os.environ.get("SUB2API_INTEL_KEEP_PER_MODEL", "400")))
 KEEP_DAYS = max(1, int(os.environ.get("SUB2API_INTEL_KEEP_DAYS", "3")))
 
 PATH_PREFIXES = (
@@ -114,6 +115,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     tool_called INTEGER NOT NULL DEFAULT 0,
     manual_rating TEXT NOT NULL DEFAULT '',
     manual_note TEXT NOT NULL DEFAULT '',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    retry_scheduled_at REAL,
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL
@@ -160,6 +163,8 @@ def init_storage() -> None:
                     if col_name not in existing:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
             ensure_cols("jobs", [
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("retry_scheduled_at", "REAL"),
                 ("ua_preset", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("ua_custom", "TEXT NOT NULL DEFAULT ''"),
                 ("resolved_ua", "TEXT NOT NULL DEFAULT ''"),
@@ -538,6 +543,10 @@ def _run_worker_job(job_id: str) -> None:
         live = LIVE.get(job_id, {})
         out = live.get("output", "")
         verdict = analyze_result(row["prompt_kind"], out, live.get("reasoning", ""), {"status": "failed", "error": str(exc), "prompt": row["prompt"]})
+        if schedule_retry(job_id, row, getattr(exc, "status", None), str(exc)):
+            LIVE.pop(job_id, None)
+            CANCEL_EVENTS.pop(job_id, None)
+            return
         db_execute(
             "UPDATE jobs SET status='failed', error=?, output=?, http_status=?, duration_ms=?, finished_at=?, verdict_json=? WHERE id=?",
             (str(exc)[:4000], out, getattr(exc, "status", None), int((time.time() - (row["created_at"] or time.time())) * 1000),
@@ -546,6 +555,10 @@ def _run_worker_job(job_id: str) -> None:
     except Exception as exc:  # noqa: BLE001
         err = f"{type(exc).__name__}: {exc}"
         verdict = analyze_result(row["prompt_kind"], "", "", {"status": "failed", "error": err, "prompt": row["prompt"]})
+        if schedule_retry(job_id, row, None, err):
+            LIVE.pop(job_id, None)
+            CANCEL_EVENTS.pop(job_id, None)
+            return
         db_execute(
             "UPDATE jobs SET status='failed', error=?, finished_at=?, verdict_json=? WHERE id=?",
             (err[:1000], time.time(), json.dumps(verdict, ensure_ascii=False), job_id),
@@ -557,6 +570,49 @@ def _run_worker_job(job_id: str) -> None:
             last = db_query("SELECT id, status, verdict_json FROM jobs WHERE id=?", (job_id,))
             db_execute("UPDATE schedules SET last_job_id=? WHERE id=?", (job_id, int(row["schedule_id"])))
         prune_history()
+
+
+MAX_AUTO_RETRIES = max(0, min(3, int(os.environ.get("SUB2API_INTEL_MAX_RETRIES", "2"))))
+
+
+def is_transient_failure(status, error_text: str) -> bool:
+    """Only retry failures that are likely temporary: 5xx, timeouts, network, 429."""
+    if status in (401, 403, 404, 400):
+        return False
+    if status == 429:
+        return True
+    if status is not None and status >= 500:
+        return True
+    low = (error_text or "").lower()
+    if any(k in low for k in ("timeout", "timed out", "超时", "connection", "dial tcp", "network", "socket", "temporarily", "overloaded", "503", "502", "500")):
+        return True
+    return False
+
+
+def schedule_retry(job_id: str, row, status, error_text: str) -> bool:
+    """Put a failed job back into the queue with backoff if retries remain."""
+    tries = int(row["retry_count"] or 0)
+    if tries >= MAX_AUTO_RETRIES or not is_transient_failure(status, error_text):
+        return False
+    delay = 5 * (2 ** tries)  # 5s, 10s, 20s
+    if status == 429:
+        delay = 20
+    db_execute(
+        "UPDATE jobs SET status='queued', retry_count=?, retry_scheduled_at=?, error=?, started_at=NULL, finished_at=NULL WHERE id=?",
+        (tries + 1, time.time() + delay, f"第 {tries + 1} 次失败，{delay}s 后自动重试：{str(error_text)[:300]}", job_id),
+    )
+    CANCEL_EVENTS[job_id] = threading.Event()
+
+    def requeue():
+        time.sleep(delay)
+        if CANCEL_EVENTS.get(job_id) and CANCEL_EVENTS[job_id].is_set():
+            return
+        with QUEUE_COND:
+            QUEUE.append(job_id)
+            QUEUE_COND.notify()
+
+    threading.Thread(target=requeue, name=f"retry-{job_id}", daemon=True).start()
+    return True
 
 
 def worker_loop() -> None:
@@ -583,6 +639,16 @@ def prune_history() -> None:
         "(SELECT id FROM jobs WHERE status IN ('completed','failed','cancelled') "
         "ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?)",
         (KEEP_COMPLETED,),
+    )
+    # Keep the newest N jobs per model so busy models cannot evict others entirely.
+    db_execute(
+        "DELETE FROM jobs WHERE status IN ('completed','failed','cancelled') AND id IN ("
+        "  SELECT id FROM ("
+        "    SELECT id, ROW_NUMBER() OVER (PARTITION BY requested_model ORDER BY COALESCE(finished_at, created_at) DESC) AS rn "
+        "    FROM jobs WHERE status IN ('completed','failed','cancelled')"
+        "  ) WHERE rn > ?"
+        ")",
+        (KEEP_PER_MODEL,),
     )
 
 
@@ -898,6 +964,39 @@ def _degraded_rate(good: int, warn: int, bad: int):
     return round(100.0 * bad / scored, 1)
 
 
+KIND_CATEGORIES = {
+    "candy": "decision", "ciallo": "decision", "dingdong": "decision",
+    "ascii": "structural", "svg": "structural", "html3d": "structural",
+    "custom": "custom",
+}
+CATEGORY_LABELS = {
+    "decision": "判定题（candy/ciallo/叮咚鸡）",
+    "structural": "结构题（字符画/鹈鹕/3D）",
+    "custom": "自定义题",
+}
+
+
+def _category_for(prompt_kind: str) -> str:
+    return KIND_CATEGORIES.get(prompt_kind or "custom", "custom")
+
+
+def _empty_counter() -> dict:
+    return {"total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0, "neutral": 0, "buckets": {}}
+
+
+def _add_to_counter(counter: dict, cls: str, bucket: int, first_bucket: int, last_bucket: int) -> None:
+    counter["total"] += 1
+    if cls == "neutral":
+        counter["neutral"] += 1
+    else:
+        counter[cls] += 1
+    if first_bucket <= bucket <= last_bucket:
+        b = counter["buckets"].setdefault(bucket, {"t": bucket, "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0})
+        b["total"] += 1
+        if cls != "neutral":
+            b[cls] += 1
+
+
 def build_degradation_stats(rows, hours: int, now_epoch: int) -> dict:
     if hours <= 6:
         bucket_seconds = 300
@@ -919,29 +1018,23 @@ def build_degradation_stats(rows, hours: int, now_epoch: int) -> dict:
         model_name = row["requested_model"] or "?"
         model = models.setdefault(model_name, {
             "model": model_name, "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0,
-            "neutral": 0, "channels": {}, "buckets": {},
+            "neutral": 0, "channels": {}, "buckets": {}, "cats": {},
         })
         cid = row["channel_id"]
         ckey = str(cid) if cid is not None else "un"
         chan = model["channels"].setdefault(ckey, {
             "channel_id": cid, "channel_name": row["channel_name"] or f"#{cid}",
-            "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0, "neutral": 0, "buckets": {},
+            "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0, "neutral": 0, "buckets": {}, "cats": {},
         })
         cls = _effective_class(row)
+        cat = _category_for(row["prompt_kind"] if "prompt_kind" in row.keys() else "custom")
+        bucket = finished // bucket_seconds * bucket_seconds
         for target in (model, chan):
-            target["total"] += 1
-            if cls == "neutral":
-                target["neutral"] += 1
-            else:
-                target[cls] += 1
-            bucket = finished // bucket_seconds * bucket_seconds
-            if first_bucket <= bucket <= last_bucket:
-                b = target["buckets"].setdefault(bucket, {"t": bucket, "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0})
-                b["total"] += 1
-                if cls != "neutral":
-                    b[cls] += 1
+            _add_to_counter(target, cls, bucket, first_bucket, last_bucket)
+            cc = target["cats"].setdefault(cat, _empty_counter())
+            _add_to_counter(cc, cls, bucket, first_bucket, last_bucket)
 
-    def finish(target: dict) -> None:
+    def finish_counter(target: dict) -> None:
         target["degraded_rate"] = _degraded_rate(target["good"], target["warn"], target["bad"])
         target["scored"] = target["good"] + target["warn"] + target["bad"]
         target["insufficient"] = 0 < target["scored"] < DEG_INSUFFICIENT_SAMPLES
@@ -956,12 +1049,43 @@ def build_degradation_stats(rows, hours: int, now_epoch: int) -> dict:
                 series.append({"t": t, "total": 0, "good": 0, "warn": 0, "bad": 0, "failed": 0, "rate": None})
         target["buckets"] = series
 
+    def finish_target(target: dict) -> None:
+        # Per-category breakdown; primary metric prefers deterministic decision questions.
+        by_kind = []
+        for cat in ("decision", "structural", "custom"):
+            cc = target["cats"].get(cat)
+            if not cc or cc["total"] == 0:
+                continue
+            finish_counter(cc)
+            cc["category"] = cat
+            cc["label"] = CATEGORY_LABELS[cat]
+            by_kind.append(cc)
+        target["by_kind"] = by_kind
+        primary = None
+        for cat in ("decision", "structural", "custom"):
+            cc = target["cats"].get(cat)
+            if cc and cc["scored"] > 0:
+                primary = (cat, cc)
+                break
+        if primary is None:
+            # only failures / neutral samples
+            primary = ("decision", None)
+        target["primary_category"] = primary[0]
+        target["primary_label"] = CATEGORY_LABELS.get(primary[0], "")
+        src = primary[1]
+        if src:
+            for key in ("total", "good", "warn", "bad", "failed", "neutral", "buckets", "degraded_rate", "scored", "insufficient"):
+                target[key] = src[key]
+        else:
+            finish_counter(target)
+        target.pop("cats", None)
+
     out_models = []
     for model in models.values():
-        finish(model)
+        finish_target(model)
         channels = list(model["channels"].values())
         for chan in channels:
-            finish(chan)
+            finish_target(chan)
         channels.sort(key=lambda c: (
             c["degraded_rate"] is None, -(c["degraded_rate"] or 0), -c["bad"], c["channel_name"].casefold()
         ))
@@ -973,6 +1097,7 @@ def build_degradation_stats(rows, hours: int, now_epoch: int) -> dict:
         "hours": hours,
         "bucket_seconds": bucket_seconds,
         "insufficient_samples": DEG_INSUFFICIENT_SAMPLES,
+        "category_labels": CATEGORY_LABELS,
         "models": out_models,
     }
 
@@ -1159,7 +1284,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
             self.send_header(
                 "Content-Security-Policy",
-                "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; "
+                "script-src 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; "
                 "img-src data: blob:; font-src data:; connect-src 'none'; frame-ancestors " + ancestors,
             )
             try:
@@ -1203,8 +1329,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/stats/degradation":
                 raw_hours = params.get("hours", ["24"])[0]
                 try:
-                    dhours = max(1, min(720, int(raw_hours)))
+                    dhours = int(raw_hours)
                 except ValueError:
+                    raise ValueError("hours 需为 1-720 的整数")
+                if not (1 <= dhours <= 720):
                     raise ValueError("hours 需为 1-720 的整数")
                 cached = DEG_CACHE.get(dhours)
                 if params.get("fresh", [""])[0] != "1" and cached and cached[0] > time.monotonic():
@@ -1212,7 +1340,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 since = int(time.time()) - dhours * 3600
                 rows = db_query(
-                    "SELECT requested_model, channel_id, channel_name, status, verdict_json, manual_rating, finished_at, created_at "
+                    "SELECT requested_model, channel_id, channel_name, status, verdict_json, manual_rating, prompt_kind, finished_at, created_at "
                     "FROM jobs WHERE COALESCE(finished_at, created_at) >= ? ORDER BY finished_at DESC LIMIT 20000",
                     (since,),
                 )

@@ -490,7 +490,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .it-deg-spark .ms-like { width: 4px; height: 12px; border-radius: 1px; background: var(--it-border); }
 .it-deg-spark .ms-like.empty { background: var(--it-surface-3); }
 .it-deg-spark .ms-like.ok { background: #22c55e; }
-.it-deg-spark .ms-like.r2 { background: #e2554f; }
+.it-deg-spark .ms-like.r2 { background: #f59e0b; }
 .it-deg-spark .ms-like.r4 { background: #b3120f; }
 .it-deg-counts { font-size: 11px; color: var(--it-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 @media (max-width: 760px) {

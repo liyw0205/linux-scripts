@@ -719,6 +719,96 @@ class ServerStorageAndApiTests(unittest.TestCase):
         self.assertIn("fresh-job-1", ids)
         server.db_execute("DELETE FROM jobs WHERE id='fresh-job-1'")
 
+    def test_degradation_by_kind_primary_decision(self):
+        now = int(time.time())
+        def row(model, kind, level, ago=10):
+            return {"requested_model": model, "channel_id": 1, "channel_name": "chA", "status": "completed",
+                    "verdict_json": json.dumps({"level": level}), "manual_rating": "", "prompt_kind": kind,
+                    "finished_at": now - ago * 60, "created_at": now - ago * 60}
+        rows = [row("m", "candy", "bad"), row("m", "candy", "good"), row("m", "html3d", "bad"), row("m", "html3d", "bad")]
+        stats = server.build_degradation_stats(rows, 24, now)
+        m = stats["models"][0]
+        # primary = decision (candy): 50%, structural (html3d): 100%
+        self.assertEqual(m["primary_category"], "decision")
+        self.assertEqual(m["degraded_rate"], 50.0)
+        kinds = {k["category"]: k for k in m["by_kind"]}
+        self.assertEqual(kinds["decision"]["degraded_rate"], 50.0)
+        self.assertEqual(kinds["structural"]["degraded_rate"], 100.0)
+
+    def test_retry_classifier(self):
+        self.assertTrue(server.is_transient_failure(502, "HTTP 502: bad gateway"))
+        self.assertTrue(server.is_transient_failure(429, "HTTP 429: rate limit"))
+        self.assertTrue(server.is_transient_failure(None, "Connection timed out"))
+        self.assertFalse(server.is_transient_failure(401, "HTTP 401: unauthorized"))
+        self.assertFalse(server.is_transient_failure(404, "HTTP 404: model not found"))
+        self.assertFalse(server.is_transient_failure(400, "HTTP 400: bad request"))
+
+    def test_schedule_retry_enqueues_and_caps(self):
+        import time as _t
+        server.init_storage()
+        row = {"retry_count": 0}
+        job_id = "retry-test-job"
+        conn = sqlite3.connect(str(server.DB_PATH))
+        conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+        conn.execute(
+            "INSERT INTO jobs (id, channel_id, channel_name, platform, account_status, schedulable, requested_model, api_type, prompt_preset, prompt_kind, prompt, max_tokens, status, created_at) "
+            "VALUES (?,1,'c','openai','active',1,'m','auto','candy','candy','p',256,'failed',?)", (job_id, _t.time()))
+        conn.commit(); conn.close()
+        self.assertTrue(server.schedule_retry(job_id, row, 502, "HTTP 502: bad gateway"))
+        j = server.get_job(job_id)
+        self.assertEqual(j["status"], "queued")
+        self.assertEqual(j["retry_count"], 1)
+        self.assertFalse(server.schedule_retry(job_id, {"retry_count": 99}, 502, "HTTP 502"))
+        server.db_execute("DELETE FROM jobs WHERE id=?", (job_id,))
+
+    def test_retention_per_model(self):
+        import time as _t
+        server.init_storage()
+        conn = sqlite3.connect(str(server.DB_PATH))
+        conn.execute("DELETE FROM jobs WHERE requested_model='retention-m'")
+        for i in range(server.KEEP_PER_MODEL + 5):
+            conn.execute(
+                "INSERT INTO jobs (id, channel_id, channel_name, platform, account_status, schedulable, requested_model, api_type, prompt_preset, prompt_kind, prompt, max_tokens, status, created_at, finished_at) "
+                "VALUES (?,1,'c','openai','active',1,'retention-m','auto','candy','candy','p',256,'completed',?,?)",
+                (f"ret-{i}", _t.time() - i, _t.time() - i))
+        conn.commit(); conn.close()
+        server.prune_history()
+        left = server.db_query("SELECT COUNT(*) AS n FROM jobs WHERE requested_model='retention-m'")[0]["n"]
+        self.assertEqual(left, server.KEEP_PER_MODEL)
+
+    def test_stats_endpoint_hours_and_kinds(self):
+        server.init_storage()
+        server.AUTH_CACHE.clear()
+        orig = server.AUTH_URL
+        # use a quick fake auth server like existing test
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        class AH(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                b = json.dumps({"data": {"role": "admin", "status": "active"}}).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        authd = HTTPServer(("127.0.0.1", 0), AH)
+        threading.Thread(target=authd.serve_forever, daemon=True).start()
+        server.AUTH_URL = f"http://127.0.0.1:{authd.server_address[1]}/me"
+        httpd = HTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            r = urllib.request.Request(base + "/intel-test/api/stats/degradation?hours=168", headers={"Authorization": "Bearer good"})
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                data = json.loads(resp.read().decode())
+            self.assertEqual(data["hours"], 168)
+            self.assertIn("category_labels", data)
+            r = urllib.request.Request(base + "/intel-test/api/stats/degradation?hours=0", headers={"Authorization": "Bearer good"})
+            try:
+                urllib.request.urlopen(r, timeout=10); self.fail("hours=0 should be rejected")
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 400)
+        finally:
+            httpd.shutdown(); httpd.server_close(); authd.shutdown(); authd.server_close()
+            server.AUTH_URL = orig
+
     def test_tunnel_routes_config_only_targets_sidecar(self):
         script = (REPO / "sub2api.sh").read_text()
         self.assertIn("sub2api-intel-test-ui.service", script)
